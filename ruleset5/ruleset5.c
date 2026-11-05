@@ -1,0 +1,3214 @@
+/* ruleset5. One 10 by 10 chunk. Entities live in the sparse set
+ * in ecs.h. load, apply, and legal_actions are adapters.
+ *
+ * The map path is one STR5 file. Its cells section is MAP5,
+ * version 6, and its entity section is OBJ5, version 5.
+ * Any other magic fails the load. MAP1 and MAP2 are not
+ * accepted. Entities come from the entity section.
+ * set_persist bit 0 writes nothing when clear and, when set,
+ * lets save copy cells and entities into one STR5 buffer.
+ * Bits 1 and 2 are the pause switch.
+ * The published image is magic MAP5. The world thread
+ * closes a tick by calling apply with a zeroed action. That
+ * bumps sim_tick, then generation. MySQL is not used.
+ * docs/architecture/ruleset.md in the protocol repository.
+ *
+ * Deer is kind 10. Hall is kind 20. A new player is kind 30.
+ * Its id is PROTO_PLAYER_OBJECT_BASE plus the account, unless
+ * ENTER claims a kind-30 body already in the store whose
+ * identity actor is the account and no login owns it yet. That
+ * claim keeps the object id and the cell. Inventory holds
+ * ECS_INV_CAP entity ids. Contained items have no position.
+ *
+ * The affordance map is a derived cache owned by this thread.
+ * It is not part of the ECS and it is not written to MAP5 or
+ * OBJ5. Predicates registered in afford_regs decide which
+ * targets look legal. The tick rebuilds that map after the
+ * queued actions and before generation is published.
+ * A log callback receives one record per committed event.
+ * MySQL stays off this thread. Rank 3 and above are built
+ * only while simulation_trace is on.
+ * Harvest and deposit use Chebyshev distance at most 1: the
+ * actor's cell and the eight neighbors. Harvest takes one from
+ * a deer and stores a contained meat item. Deposit names the
+ * carried item. The hall is the single hall in that range.
+ * Quantity 0 destroys the deer. Pickup and drop move a
+ * ground item across that same range. Drop requires an empty
+ * cell. A game master's ENTER reserved0 is
+ * PROTO_ACCOUNT_GAME_MASTER. That bit is memory on the player
+ * slot. Save does not write it, and LEAVE clears it. Kick,
+ * destroy, create, and modify-terrain are listed only while it
+ * is set, including while the tick is paused. The cache image
+ * ends with one cargo block of every player pack.
+ */
+
+#include "rulesets/ruleset5.h"
+#include "view/view.h"
+
+#include "ecs.h"
+#include "sim_event.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define RULESET5_SIDE 10
+#define RULESET5_ITEM_BASE 1000ull
+
+static struct ecs_world *rs5;
+static struct proto_map5_affords afford_map;
+static int afford_dirty;
+static int persist_on;
+static int store_dirty;
+static int pause_mode; /* 0 off, 1 any player, 2 game master */
+static int trace_config;
+static ruleset5_log_fn log_fn;
+
+static void note_destroyed(struct ecs_world *w, uint64_t actor, uint64_t entity, const char *why);
+static int paused;
+static int tick_blocked;
+static int tick_latched;
+static uint32_t afford_actor_limit = PROTO_MAP5_AFFORD_ACTORS;
+static struct proto_enter enter_annex;
+static int enter_annex_set;
+
+void ruleset5_note_enter(const struct proto_enter *enter)
+{
+	memset(&enter_annex, 0, sizeof enter_annex);
+	enter_annex_set = 0;
+	if (enter == NULL)
+		return;
+	enter_annex = *enter;
+	enter_annex_set = 1;
+}
+
+static void take_enter(struct proto_enter *out, int *set)
+{
+	*out = enter_annex;
+	*set = enter_annex_set;
+	memset(&enter_annex, 0, sizeof enter_annex);
+	enter_annex_set = 0;
+}
+
+static void afford_touch(void)
+{
+	afford_dirty = 1;
+}
+
+static void store_touch(void)
+{
+	__atomic_store_n(&store_dirty, 1, __ATOMIC_RELAXED);
+}
+
+static void place(struct ecs_world *w, uint32_t slot, int32_t x, int32_t y)
+{
+	ecs_set_pos(w, slot, x, y);
+	afford_touch();
+}
+
+static void destroy_slot(struct ecs_world *w, uint32_t slot)
+{
+	int placed;
+
+	if (slot >= ECS_MAX || w->sparse[slot] == ECS_NONE)
+		return;
+	placed = (w->mask[slot] & ECS_POS) != 0;
+	ecs_destroy(w, slot);
+	if (placed)
+		afford_touch();
+}
+
+/* Drop the id from every inventory, then destroy contained
+ * entities, then the entity. A hall or a player takes its
+ * contents with it.
+ */
+static void unlink_held(struct ecs_world *w, uint64_t object_id)
+{
+	uint32_t i;
+
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+
+		if (w->mask[slot] & ECS_INV)
+			ecs_inv_remove(w, slot, object_id);
+	}
+}
+
+static void destroy_tree(struct ecs_world *w, uint32_t slot, uint64_t actor, const char *why)
+{
+	uint64_t held[ECS_INV_CAP];
+	uint64_t id;
+	uint32_t n;
+	uint32_t i;
+
+	if (slot >= ECS_MAX || w->sparse[slot] == ECS_NONE)
+		return;
+	n = w->inv_n[slot];
+	if (n > ECS_INV_CAP)
+		n = ECS_INV_CAP;
+	for (i = 0; i < n; i++)
+		held[i] = w->inv[slot][i];
+	for (i = 0; i < n; i++) {
+		uint32_t item = ecs_find(w, held[i]);
+
+		if (item != ECS_NONE)
+			destroy_tree(w, item, actor, why);
+	}
+	if (w->sparse[slot] == ECS_NONE)
+		return;
+	id = w->id[slot];
+	note_destroyed(w, actor, id, why);
+	unlink_held(w, id);
+	destroy_slot(w, slot);
+}
+
+/* Read the one store. A missing path, a short file, and a file
+ * past the size cap all fail.
+ */
+static int read_file(const char *path, unsigned char **out, size_t *n, size_t min_n)
+{
+	int fd;
+	struct stat st;
+	unsigned char *buf;
+	size_t got = 0;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		fprintf(stderr, "simulation: map %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	if (fstat(fd, &st) != 0) {
+		fprintf(stderr, "simulation: map %s: %s\n", path, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	if (st.st_size < (off_t)min_n || st.st_size > (1 << 20)) {
+		fprintf(stderr, "simulation: map %s: %s\n", path,
+			st.st_size < (off_t)min_n ? "short" : "bad image");
+		close(fd);
+		return -1;
+	}
+	buf = malloc((size_t)st.st_size);
+	if (buf == NULL) {
+		close(fd);
+		return -1;
+	}
+	while (got < (size_t)st.st_size) {
+		ssize_t nread = read(fd, buf + got, (size_t)st.st_size - got);
+
+		if (nread < 0) {
+			if (errno == EINTR)
+				continue;
+			free(buf);
+			close(fd);
+			return -1;
+		}
+		if (nread == 0)
+			break;
+		got += (size_t)nread;
+	}
+	close(fd);
+	if (got != (size_t)st.st_size) {
+		free(buf);
+		fprintf(stderr, "simulation: map %s: short read\n", path);
+		return -1;
+	}
+	*out = buf;
+	*n = got;
+	return 0;
+}
+
+static int grid_10x10(const struct proto_map5_cell *cells, uint32_t count)
+{
+	unsigned char seen[RULESET5_SIDE * RULESET5_SIDE];
+	uint32_t i;
+
+	if (count != RULESET5_SIDE * RULESET5_SIDE)
+		return 0;
+	memset(seen, 0, sizeof seen);
+	for (i = 0; i < count; i++) {
+		int32_t x = cells[i].x;
+		int32_t y = cells[i].y;
+		unsigned slot;
+
+		if (x < 0 || y < 0 || x >= RULESET5_SIDE || y >= RULESET5_SIDE)
+			return 0;
+		slot = (unsigned)y * RULESET5_SIDE + (unsigned)x;
+		if (seen[slot])
+			return 0;
+		seen[slot] = 1;
+	}
+	return 1;
+}
+
+static int parse_map5(const unsigned char *bytes, size_t n, struct proto_map5_chunk *chunk)
+{
+	size_t need;
+
+	if (n < sizeof *chunk)
+		return -1;
+	memcpy(chunk, bytes, sizeof *chunk);
+	if (chunk->magic != PROTO_MAP5_MAGIC || chunk->version != PROTO_MAP5_VERSION)
+		return -1;
+	if (chunk->cell_count > PROTO_VIEW_MAX_CELLS || chunk->objects_reserved != 0)
+		return -1;
+	need = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map5_cell);
+	if (n != need)
+		return -1;
+	return 0;
+}
+
+static uint16_t rd_u16(const unsigned char *p)
+{
+	uint16_t v;
+
+	memcpy(&v, p, sizeof v);
+	return v;
+}
+
+static uint32_t rd_u32(const unsigned char *p)
+{
+	uint32_t v;
+
+	memcpy(&v, p, sizeof v);
+	return v;
+}
+
+static uint64_t rd_u64(const unsigned char *p)
+{
+	uint64_t v;
+
+	memcpy(&v, p, sizeof v);
+	return v;
+}
+
+static int32_t rd_i32(const unsigned char *p)
+{
+	int32_t v;
+
+	memcpy(&v, p, sizeof v);
+	return v;
+}
+
+static int take_comp(const unsigned char *bytes, size_t n, size_t *off,
+		     uint16_t *type, const unsigned char **payload, uint16_t *sz)
+{
+	if (*off + sizeof(struct proto_comp_hdr) > n)
+		return -1;
+	*type = rd_u16(bytes + *off);
+	*sz = rd_u16(bytes + *off + 2);
+	*off += sizeof(struct proto_comp_hdr);
+	if (*off + *sz > n)
+		return -1;
+	*payload = bytes + *off;
+	*off += *sz;
+	return 0;
+}
+
+static int apply_comp(struct ecs_world *w, uint32_t slot, uint16_t type,
+		      const unsigned char *payload, uint16_t sz)
+{
+	if (type == PROTO_COMP_POSITION) {
+		if (sz < 8)
+			return -1;
+		place(w, slot, rd_i32(payload), rd_i32(payload + 4));
+		return 0;
+	}
+	if (type == PROTO_COMP_KIND) {
+		if (sz < 4)
+			return -1;
+		ecs_set_kind(w, slot, rd_u32(payload));
+		return 0;
+	}
+	if (type == PROTO_COMP_NAME) {
+		uint16_t len;
+
+		if (sz < 2)
+			return -1;
+		len = rd_u16(payload);
+		if ((size_t)len + 2u > sz || len > PROTO_MAP5_NAME_MAX)
+			return -1;
+		ecs_set_name(w, slot, (const char *)(payload + 2), len);
+		return 0;
+	}
+	if (type == PROTO_COMP_QUANTITY) {
+		if (sz < 4)
+			return -1;
+		ecs_set_qty(w, slot, rd_i32(payload));
+		return 0;
+	}
+	if (type == PROTO_COMP_CAPACITY) {
+		if (sz < 4)
+			return -1;
+		ecs_set_cap(w, slot, rd_i32(payload));
+		return 0;
+	}
+	if (type == PROTO_COMP_INVENTORY) {
+		uint32_t count;
+		uint32_t i;
+
+		if (sz < 4)
+			return -1;
+		count = rd_u32(payload);
+		if (count > ECS_INV_CAP || 4u + count * 8u > sz)
+			return -1;
+		if (count == 0) {
+			w->mask[slot] |= ECS_INV;
+			w->inv_n[slot] = 0;
+			return 0;
+		}
+		for (i = 0; i < count; i++) {
+			if (ecs_inv_add(w, slot, rd_u64(payload + 4 + i * 8u)) != 0)
+				return -1;
+		}
+		return 0;
+	}
+	if (type == PROTO_COMP_ACCOUNT) {
+		uint64_t account;
+
+		if (sz < 8)
+			return -1;
+		account = rd_u64(payload);
+		if (ecs_set_player(w, slot, account) != 0)
+			return -1;
+		return 0;
+	}
+	if (type == PROTO_COMP_VITALS) {
+		if (sz != sizeof(struct proto_comp_vitals))
+			return -1;
+		if (payload[0] > 100 || payload[1] > 100 || payload[2] > 100)
+			return -1;
+		w->health[slot] = payload[0];
+		w->thirst[slot] = payload[1];
+		w->hunger[slot] = payload[2];
+		w->mask[slot] |= ECS_VITALS;
+		return 0;
+	}
+	if (type == PROTO_COMP_IDENTITY) {
+		struct proto_comp_identity ident;
+
+		if (sz != sizeof ident)
+			return -1;
+		memcpy(&ident, payload, sizeof ident);
+		if (ident.kind != PROTO_IDENTITY_PLAYER &&
+		    ident.kind != PROTO_IDENTITY_AGENT &&
+		    ident.kind != PROTO_IDENTITY_FAMILY)
+			return -1;
+		if (ident.caste_len > 32)
+			return -1;
+		w->ident_kind[slot] = ident.kind;
+		w->ident_singleton[slot] = ident.singleton;
+		w->caste_len[slot] = ident.caste_len;
+		w->family_id[slot] = ident.family_id;
+		w->ident_actor[slot] = ident.actor_id;
+		memset(w->caste[slot], 0, 32);
+		if (ident.caste_len != 0)
+			memcpy(w->caste[slot], ident.caste, ident.caste_len);
+		w->mask[slot] |= ECS_IDENTITY;
+		return 0;
+	}
+	return 0;
+}
+
+static int parse_obj5(struct ecs_world *w, const unsigned char *bytes, size_t n)
+{
+	struct proto_obj5_chunk hdr;
+	uint32_t e;
+	size_t off;
+
+	if (n < sizeof hdr)
+		return -1;
+	memcpy(&hdr, bytes, sizeof hdr);
+	if (hdr.magic != PROTO_OBJ5_MAGIC || hdr.version != PROTO_OBJ5_VERSION)
+		return -1;
+	if (hdr.entity_count > ECS_MAX)
+		return -1;
+	off = sizeof hdr;
+	for (e = 0; e < hdr.entity_count; e++) {
+		uint64_t id;
+		uint16_t comps;
+		uint16_t i;
+		uint32_t slot;
+
+		if (off + PROTO_OBJ5_ENTITY_BYTES > n)
+			return -1;
+		id = rd_u64(bytes + off);
+		comps = rd_u16(bytes + off + 8);
+		off += PROTO_OBJ5_ENTITY_BYTES;
+		slot = ecs_spawn(w, id);
+		if (slot == ECS_NONE)
+			return -1;
+		if (id >= w->next_id && id < PROTO_PLAYER_OBJECT_BASE)
+			w->next_id = id + 1u;
+		for (i = 0; i < comps; i++) {
+			uint16_t type;
+			uint16_t sz;
+			const unsigned char *payload;
+
+			if (take_comp(bytes, n, &off, &type, &payload, &sz) != 0)
+				return -1;
+			if (apply_comp(w, slot, type, payload, sz) != 0)
+				return -1;
+		}
+		{
+			int vitals = (w->mask[slot] & ECS_VITALS) != 0;
+			int ident = (w->mask[slot] & ECS_IDENTITY) != 0;
+
+			if (vitals != ident)
+				return -1;
+		}
+	}
+	if (off != n)
+		return -1;
+	if (w->next_id < RULESET5_ITEM_BASE)
+		w->next_id = RULESET5_ITEM_BASE;
+	w->generation = hdr.generation > w->generation ? hdr.generation : w->generation;
+	return 0;
+}
+
+static int terrain_at(const struct ecs_world *w, int32_t x, int32_t y, uint32_t *terrain)
+{
+	uint32_t i;
+
+	for (i = 0; i < w->cell_count; i++) {
+		if (w->cells[i].x == x && w->cells[i].y == y) {
+			*terrain = w->cells[i].terrain_id;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* The only "looks legal" check for a destination cell. Rebuild
+ * and the movement callback both call this. A missing cell or
+ * blocked terrain is REJECTED. Another positioned entity is
+ * NOT_AFFORDED. self is ECS_NONE when the actor is not placed yet.
+ */
+static int cell_enterable(const struct ecs_world *w, uint32_t self, int32_t x, int32_t y,
+			  uint16_t *code, uint32_t *detail)
+{
+	uint32_t terrain;
+	uint32_t occ[ECS_MAX];
+	uint32_t n;
+	uint32_t i;
+
+	*code = (uint16_t)PROTO_RESULT_REJECTED;
+	*detail = 0;
+	if (!terrain_at(w, x, y, &terrain))
+		return 0;
+	if (terrain == PROTO_TERRAIN_WATER || terrain == PROTO_TERRAIN_MOUNTAIN) {
+		*detail = terrain;
+		return 0;
+	}
+	n = ecs_at(w, x, y, occ, ECS_MAX);
+	for (i = 0; i < n; i++) {
+		if (self != ECS_NONE && occ[i] == self)
+			continue;
+		if (w->mask[occ[i]] & ECS_POS) {
+			*code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
+			*detail = 0;
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int first_walkable(const struct ecs_world *w, int32_t *x, int32_t *y)
+{
+	int32_t yy;
+	int32_t xx;
+
+	for (yy = 0; yy < RULESET5_SIDE; yy++) {
+		for (xx = 0; xx < RULESET5_SIDE; xx++) {
+			uint16_t code;
+			uint32_t detail;
+
+			if (!cell_enterable(w, ECS_NONE, xx, yy, &code, &detail))
+				continue;
+			*x = xx;
+			*y = yy;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+typedef void (*afford_collect_fn)(const struct ecs_world *w, uint32_t self,
+				  struct proto_afford_target *out, uint32_t *n);
+
+static void collect_step(const struct ecs_world *w, uint32_t self, int32_t dx, int32_t dy,
+			 struct proto_afford_target *out, uint32_t *n)
+{
+	struct proto_afford_target step;
+	uint16_t code;
+	uint32_t detail;
+
+	if (*n >= PROTO_MAP5_AFFORD_TARGETS || (w->mask[self] & ECS_POS) == 0)
+		return;
+	step.entity_id = 0;
+	step.x = w->x[self] + dx;
+	step.y = w->y[self] + dy;
+	if (!cell_enterable(w, self, step.x, step.y, &code, &detail))
+		return;
+	out[(*n)++] = step;
+}
+
+static void collect_w(const struct ecs_world *w, uint32_t self, struct proto_afford_target *out,
+		      uint32_t *n)
+{
+	collect_step(w, self, 0, 1, out, n);
+}
+
+static void collect_a(const struct ecs_world *w, uint32_t self, struct proto_afford_target *out,
+		      uint32_t *n)
+{
+	collect_step(w, self, -1, 0, out, n);
+}
+
+static void collect_s(const struct ecs_world *w, uint32_t self, struct proto_afford_target *out,
+		      uint32_t *n)
+{
+	collect_step(w, self, 0, -1, out, n);
+}
+
+static void collect_d(const struct ecs_world *w, uint32_t self, struct proto_afford_target *out,
+		      uint32_t *n)
+{
+	collect_step(w, self, 1, 0, out, n);
+}
+
+/* Chebyshev distance at most 1: the same cell or any of the
+ * eight neighbors. max(|dx|, |dy|) <= 1.
+ */
+static int within_one(const struct ecs_world *w, uint32_t a, uint32_t b)
+{
+	int32_t dx;
+	int32_t dy;
+
+	if ((w->mask[a] & ECS_POS) == 0 || (w->mask[b] & ECS_POS) == 0)
+		return 0;
+	dx = w->x[a] - w->x[b];
+	dy = w->y[a] - w->y[b];
+	if (dx < 0)
+		dx = -dx;
+	if (dy < 0)
+		dy = -dy;
+	return dx <= 1 && dy <= 1;
+}
+
+/* Shared by the harvest collector and the harvest callback.
+ * The callback calls it only after the published-map backstop.
+ */
+static int harvest_ok(const struct ecs_world *w, uint32_t who, uint32_t deer, uint16_t *code)
+{
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		*code = (uint16_t)PROTO_RESULT_NO_ACTOR;
+		return 0;
+	}
+	if (deer == ECS_NONE || (w->mask[deer] & (ECS_POS | ECS_KIND)) != (ECS_POS | ECS_KIND) ||
+	    w->kind[deer] != RULESET5_KIND_DEER) {
+		*code = (uint16_t)PROTO_RESULT_NO_TARGET;
+		return 0;
+	}
+	if (!within_one(w, who, deer)) {
+		*code = (uint16_t)PROTO_RESULT_OUT_OF_RANGE;
+		return 0;
+	}
+	if ((w->mask[deer] & ECS_QTY) == 0 || w->qty[deer] <= 0) {
+		*code = (uint16_t)PROTO_RESULT_EMPTY;
+		return 0;
+	}
+	if (w->inv_n[who] >= ECS_INV_CAP) {
+		*code = (uint16_t)PROTO_RESULT_FULL;
+		return 0;
+	}
+	*code = (uint16_t)PROTO_RESULT_OK;
+	return 1;
+}
+
+/* Quantity of this item. A live entity with no ECS_QTY counts as 1.
+ * Callers do not use this on a missing entity.
+ */
+static int32_t item_add(const struct ecs_world *w, uint32_t item)
+{
+	if (item != ECS_NONE && (w->mask[item] & ECS_QTY))
+		return w->qty[item];
+	return 1;
+}
+
+/* The single positioned hall within Chebyshev range, or none. */
+static int hall_in_range(const struct ecs_world *w, uint32_t who, uint32_t *hall_out)
+{
+	uint32_t i;
+	uint32_t found = ECS_NONE;
+	uint32_t n = 0;
+
+	if ((w->mask[who] & ECS_POS) == 0)
+		return 0;
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+
+		if ((w->mask[slot] & (ECS_POS | ECS_KIND)) != (ECS_POS | ECS_KIND))
+			continue;
+		if (w->kind[slot] != RULESET5_KIND_HALL)
+			continue;
+		if (!within_one(w, who, slot))
+			continue;
+		n++;
+		found = slot;
+	}
+	if (n != 1)
+		return 0;
+	*hall_out = found;
+	return 1;
+}
+
+static int hall_accepts(const struct ecs_world *w, uint32_t hall, uint32_t item)
+{
+	int32_t have;
+	int32_t add;
+
+	add = item_add(w, item);
+	have = (w->mask[hall] & ECS_QTY) ? w->qty[hall] : 0;
+	if ((w->mask[hall] & ECS_CAP) == 0 || have + add > w->capv[hall] ||
+	    w->inv_n[hall] >= ECS_INV_CAP)
+		return 0;
+	return 1;
+}
+
+static int inv_has(const struct ecs_world *w, uint32_t slot, uint64_t object_id)
+{
+	uint32_t i;
+	uint32_t n = w->inv_n[slot];
+
+	if (n > ECS_INV_CAP)
+		n = ECS_INV_CAP;
+	for (i = 0; i < n; i++) {
+		if (w->inv[slot][i] == object_id)
+			return 1;
+	}
+	return 0;
+}
+
+static int inv_index(const struct ecs_world *w, uint32_t slot, uint64_t object_id,
+		     uint32_t *index)
+{
+	uint32_t i;
+	uint32_t n = w->inv_n[slot];
+
+	if (n > ECS_INV_CAP)
+		n = ECS_INV_CAP;
+	for (i = 0; i < n; i++) {
+		if (w->inv[slot][i] != object_id)
+			continue;
+		*index = i;
+		return 0;
+	}
+	return -1;
+}
+
+/* Shared by the deposit callback after the published-map backstop.
+ * who is the player slot. item_id is the carried item.
+ */
+static int deposit_ok(const struct ecs_world *w, uint32_t who, uint64_t item_id, uint16_t *code)
+{
+	uint32_t hall;
+	uint32_t item;
+
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		*code = (uint16_t)PROTO_RESULT_NO_ACTOR;
+		return 0;
+	}
+	if (!hall_in_range(w, who, &hall)) {
+		*code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
+		return 0;
+	}
+	if (!inv_has(w, who, item_id)) {
+		*code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
+		return 0;
+	}
+	item = ecs_find(w, item_id);
+	if (item == ECS_NONE) {
+		*code = (uint16_t)PROTO_RESULT_NO_TARGET;
+		return 0;
+	}
+	if (!hall_accepts(w, hall, item)) {
+		*code = (uint16_t)PROTO_RESULT_FULL;
+		return 0;
+	}
+	*code = (uint16_t)PROTO_RESULT_OK;
+	return 1;
+}
+
+static void collect_matches(const struct ecs_world *w, uint32_t self,
+			    int (*ok)(const struct ecs_world *, uint32_t, uint32_t, uint16_t *),
+			    struct proto_afford_target *out, uint32_t *n)
+{
+	uint32_t i;
+
+	if ((w->mask[self] & ECS_POS) == 0)
+		return;
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+		uint16_t code;
+		struct proto_afford_target tg;
+
+		if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+			return;
+		if (!ok(w, self, slot, &code))
+			continue;
+		tg.entity_id = w->id[slot];
+		tg.x = w->x[slot];
+		tg.y = w->y[slot];
+		out[(*n)++] = tg;
+	}
+}
+
+static void collect_harvest(const struct ecs_world *w, uint32_t self,
+			    struct proto_afford_target *out, uint32_t *n)
+{
+	collect_matches(w, self, harvest_ok, out, n);
+}
+
+static void collect_deposit(const struct ecs_world *w, uint32_t self,
+			    struct proto_afford_target *out, uint32_t *n)
+{
+	uint32_t hall;
+	uint32_t i;
+	uint32_t count;
+
+	if ((w->mask[self] & ECS_POS) == 0)
+		return;
+	if (!hall_in_range(w, self, &hall))
+		return;
+	count = w->inv_n[self];
+	if (count > ECS_INV_CAP)
+		count = ECS_INV_CAP;
+	for (i = 0; i < count; i++) {
+		uint64_t id = w->inv[self][i];
+		uint32_t item;
+		struct proto_afford_target tg;
+
+		if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+			return;
+		item = ecs_find(w, id);
+		if (item == ECS_NONE)
+			continue;
+		if (!hall_accepts(w, hall, item))
+			continue;
+		tg.entity_id = id;
+		tg.x = w->x[hall];
+		tg.y = w->y[hall];
+		out[(*n)++] = tg;
+	}
+}
+
+static int actor_gm(const struct ecs_world *w, uint32_t self)
+{
+	return self < ECS_MAX && (w->mask[self] & ECS_PLAYER) != 0 && w->gm[self] != 0;
+}
+
+/* A carried or ground item. Deer, halls, and players are bodies. */
+static int item_kind(const struct ecs_world *w, uint32_t slot)
+{
+	if ((w->mask[slot] & ECS_KIND) == 0 || w->kind[slot] == 0)
+		return 0;
+	if (w->kind[slot] == RULESET5_KIND_DEER || w->kind[slot] == RULESET5_KIND_HALL ||
+	    w->kind[slot] == RULESET5_KIND_PLAYER)
+		return 0;
+	return 1;
+}
+
+static void add_target(struct proto_afford_target *out, uint32_t *n, uint64_t entity, int32_t x,
+		       int32_t y)
+{
+	if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+		return;
+	out[*n].entity_id = entity;
+	out[*n].x = x;
+	out[*n].y = y;
+	(*n)++;
+}
+
+/* One marker so the action id is published. The cell is the
+ * command's x, y, checked in apply.
+ */
+static void collect_gm_mark(const struct ecs_world *w, uint32_t self,
+			    struct proto_afford_target *out, uint32_t *n)
+{
+	if (!actor_gm(w, self))
+		return;
+	add_target(out, n, ~0ull, INT32_MIN, INT32_MIN);
+}
+
+/* Kick, destroy, create, and terrain stay listed and still apply
+ * while the tick is paused. The collectors publish them only for
+ * a game master.
+ */
+static int gm_edit(uint16_t action_id)
+{
+	return action_id == (uint16_t)PROTO_ACTION_KICK ||
+	       action_id == (uint16_t)PROTO_ACTION_DESTROY ||
+	       action_id == (uint16_t)PROTO_ACTION_CREATE ||
+	       action_id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
+}
+
+/* pause_mode 1 is any player. 2 is a game master. 0 offers neither. */
+static int pause_allowed(const struct ecs_world *w, uint32_t self)
+{
+	if ((w->mask[self] & (ECS_PLAYER | ECS_POS)) != (ECS_PLAYER | ECS_POS))
+		return 0;
+	if (pause_mode == 1)
+		return 1;
+	if (pause_mode == 2)
+		return actor_gm(w, self);
+	return 0;
+}
+
+static void collect_pause(const struct ecs_world *w, uint32_t self,
+			  struct proto_afford_target *out, uint32_t *n)
+{
+	if (paused || !pause_allowed(w, self))
+		return;
+	add_target(out, n, ~0ull, INT32_MIN, INT32_MIN);
+}
+
+static void collect_unpause(const struct ecs_world *w, uint32_t self,
+			    struct proto_afford_target *out, uint32_t *n)
+{
+	if (!paused || !pause_allowed(w, self))
+		return;
+	add_target(out, n, ~0ull, INT32_MIN, INT32_MIN);
+}
+
+/* One marker. The command's target_id carries the mode or the id. */
+static void collect_trace(const struct ecs_world *w, uint32_t self,
+			  struct proto_afford_target *out, uint32_t *n)
+{
+	if (!trace_config || !actor_gm(w, self))
+		return;
+	add_target(out, n, ~0ull, INT32_MIN, INT32_MIN);
+}
+
+static void collect_create(const struct ecs_world *w, uint32_t self,
+			   struct proto_afford_target *out, uint32_t *n)
+{
+	if (!actor_gm(w, self))
+		return;
+	add_target(out, n, RULESET5_KIND_DEER, 0, 0);
+	add_target(out, n, RULESET5_KIND_HALL, 0, 0);
+}
+
+static void collect_terrain(const struct ecs_world *w, uint32_t self,
+			    struct proto_afford_target *out, uint32_t *n)
+{
+	uint32_t terrain;
+
+	if (!actor_gm(w, self))
+		return;
+	for (terrain = PROTO_TERRAIN_WATER; terrain <= PROTO_TERRAIN_MOUNTAIN; terrain++)
+		add_target(out, n, terrain, 0, 0);
+}
+
+static void collect_pickup(const struct ecs_world *w, uint32_t self,
+			   struct proto_afford_target *out, uint32_t *n)
+{
+	uint32_t i;
+
+	if ((w->mask[self] & ECS_POS) == 0 || w->inv_n[self] >= ECS_INV_CAP)
+		return;
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+
+		if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+			return;
+		if (slot == self || (w->mask[slot] & ECS_POS) == 0 || !item_kind(w, slot))
+			continue;
+		if (!within_one(w, self, slot))
+			continue;
+		add_target(out, n, w->id[slot], w->x[slot], w->y[slot]);
+	}
+}
+
+static void collect_drop(const struct ecs_world *w, uint32_t self, struct proto_afford_target *out,
+			 uint32_t *n)
+{
+	uint32_t i;
+	uint32_t count;
+
+	if ((w->mask[self] & ECS_POS) == 0)
+		return;
+	count = w->inv_n[self];
+	if (count > ECS_INV_CAP)
+		count = ECS_INV_CAP;
+	for (i = 0; i < count; i++) {
+		uint64_t id = w->inv[self][i];
+		uint32_t item = ecs_find(w, id);
+
+		if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+			return;
+		if (item == ECS_NONE || !item_kind(w, item))
+			continue;
+		add_target(out, n, id, 0, 0);
+	}
+}
+
+/* Registering another action adds a row here. The cache layout
+ * and the publish walk do not change.
+ */
+static const struct {
+	uint16_t action_id;
+	afford_collect_fn collect;
+} afford_regs[] = {
+	{ (uint16_t)PROTO_ACTION_W, collect_w },
+	{ (uint16_t)PROTO_ACTION_A, collect_a },
+	{ (uint16_t)PROTO_ACTION_S, collect_s },
+	{ (uint16_t)PROTO_ACTION_D, collect_d },
+	{ (uint16_t)PROTO_ACTION_HARVEST, collect_harvest },
+	{ (uint16_t)PROTO_ACTION_DEPOSIT, collect_deposit },
+	{ (uint16_t)PROTO_ACTION_KICK, collect_gm_mark },
+	{ (uint16_t)PROTO_ACTION_DESTROY, collect_gm_mark },
+	{ (uint16_t)PROTO_ACTION_CREATE, collect_create },
+	{ (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, collect_terrain },
+	{ (uint16_t)PROTO_ACTION_PICKUP, collect_pickup },
+	{ (uint16_t)PROTO_ACTION_DROP, collect_drop },
+	{ (uint16_t)PROTO_ACTION_PAUSE, collect_pause },
+	{ (uint16_t)PROTO_ACTION_UNPAUSE, collect_unpause },
+	{ (uint16_t)PROTO_ACTION_TRACE_MODE, collect_trace },
+	{ (uint16_t)PROTO_ACTION_TRACE_TARGET, collect_trace },
+};
+
+static void afford_rebuild(struct ecs_world *w)
+{
+	uint32_t i;
+	int stale = afford_dirty;
+
+	memset(&afford_map, 0, sizeof afford_map);
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+		struct proto_map5_afford_actor *actor;
+		uint32_t r;
+
+		if ((w->mask[slot] & (ECS_PLAYER | ECS_POS)) != (ECS_PLAYER | ECS_POS))
+			continue;
+		if (afford_map.actor_count >= afford_actor_limit)
+			break;
+		actor = &afford_map.actors[afford_map.actor_count];
+		actor->actor_id = w->account[slot];
+		for (r = 0; r < (uint32_t)(sizeof afford_regs / sizeof afford_regs[0]); r++) {
+			struct proto_map5_afford_action *act;
+			uint32_t n = 0;
+
+			if (actor->action_count >= PROTO_MAP5_AFFORD_ACTIONS)
+				break;
+			if (paused &&
+			    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_UNPAUSE &&
+			    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_TRACE_MODE &&
+			    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_TRACE_TARGET &&
+			    !gm_edit(afford_regs[r].action_id))
+				continue;
+			act = &actor->actions[actor->action_count];
+			afford_regs[r].collect(w, slot, act->targets, &n);
+			if (n == 0)
+				continue;
+			act->action_id = afford_regs[r].action_id;
+			act->target_count = (uint16_t)n;
+			actor->action_count++;
+		}
+		if (actor->action_count == 0)
+			memset(actor, 0, sizeof *actor);
+		else
+			afford_map.actor_count++;
+	}
+	/* The tick rebuilds whether or not a mutation set the flag.
+	 * The read keeps that store live. The rebuild then clears it.
+	 */
+	(void)stale;
+	afford_dirty = 0;
+}
+
+static int afford_listed(uint64_t actor_id, uint16_t action_id, uint64_t entity, int32_t x,
+			 int32_t y)
+{
+	uint32_t a;
+
+	for (a = 0; a < afford_map.actor_count && a < PROTO_MAP5_AFFORD_ACTORS; a++) {
+		const struct proto_map5_afford_actor *actor = &afford_map.actors[a];
+		uint32_t i;
+
+		if (actor->actor_id != actor_id)
+			continue;
+		for (i = 0; i < actor->action_count && i < PROTO_MAP5_AFFORD_ACTIONS; i++) {
+			const struct proto_map5_afford_action *act = &actor->actions[i];
+			uint32_t t;
+
+			if (act->action_id != action_id)
+				continue;
+			for (t = 0; t < act->target_count && t < PROTO_MAP5_AFFORD_TARGETS; t++) {
+				const struct proto_afford_target *tg = &act->targets[t];
+
+				if (tg->entity_id == entity && tg->x == x && tg->y == y)
+					return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+/* Entity pair in the published set. entity 0 is a cell, so a
+ * harvest or deposit with no target id is absent.
+ */
+static int afford_has(uint64_t actor_id, uint16_t action_id, uint64_t entity)
+{
+	uint32_t a;
+
+	if (entity == 0)
+		return 0;
+	for (a = 0; a < afford_map.actor_count && a < PROTO_MAP5_AFFORD_ACTORS; a++) {
+		const struct proto_map5_afford_actor *actor = &afford_map.actors[a];
+		uint32_t i;
+
+		if (actor->actor_id != actor_id)
+			continue;
+		for (i = 0; i < actor->action_count && i < PROTO_MAP5_AFFORD_ACTIONS; i++) {
+			const struct proto_map5_afford_action *act = &actor->actions[i];
+			uint32_t t;
+
+			if (act->action_id != action_id)
+				continue;
+			for (t = 0; t < act->target_count && t < PROTO_MAP5_AFFORD_TARGETS; t++) {
+				if (act->targets[t].entity_id == entity)
+					return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+static struct proto_map5_tail *tail_of(struct proto_map_chunk *chunk)
+{
+	unsigned char *base = (unsigned char *)chunk;
+	size_t off = sizeof *chunk +
+		     (size_t)chunk->cell_count * sizeof(struct proto_map5_cell) +
+		     (size_t)PROTO_MAP5_OBJECT_CAP * sizeof(struct proto_map_object);
+
+	return (struct proto_map5_tail *)(base + off);
+}
+
+static void project(struct ecs_world *w, struct proto_map_chunk *chunk)
+{
+	struct proto_map5_cell *cells;
+	struct proto_map_object *objects;
+	struct proto_map5_tail *tail;
+	struct proto_map5_pub *pubs;
+	struct proto_map5_result *results;
+	uint32_t nobj = 0;
+	uint32_t i;
+	uint32_t nres;
+
+	cells = (struct proto_map5_cell *)(chunk + 1);
+	objects = (struct proto_map_object *)((unsigned char *)cells +
+					      (size_t)w->cell_count * sizeof *cells);
+	chunk->magic = PROTO_MAP5_MAGIC;
+	chunk->version = (uint16_t)PROTO_MAP5_VERSION;
+	chunk->reserved0 = 0;
+	chunk->flags = 0;
+	if (paused)
+		chunk->flags |= (uint32_t)PROTO_MAP_PAUSED;
+	if (pause_mode == 2)
+		chunk->flags |= (uint32_t)PROTO_MAP_PAUSE_GM;
+	chunk->generation = w->generation;
+	chunk->cell_count = w->cell_count;
+	memcpy(cells, w->cells, (size_t)w->cell_count * sizeof *cells);
+	tail = tail_of(chunk);
+	pubs = (struct proto_map5_pub *)(tail + 1);
+	results = (struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+		struct proto_map_object *obj;
+		struct proto_map5_pub *pub;
+
+		if ((w->mask[slot] & ECS_POS) == 0)
+			continue;
+		if (nobj >= PROTO_MAP5_OBJECT_CAP)
+			break;
+		obj = &objects[nobj];
+		pub = &pubs[nobj];
+		memset(obj, 0, sizeof *obj);
+		memset(pub, 0, sizeof *pub);
+		obj->object_id = w->id[slot];
+		obj->x = w->x[slot];
+		obj->y = w->y[slot];
+		obj->designation_id = (w->mask[slot] & ECS_KIND) ? w->kind[slot] : 0;
+		pub->object_id = obj->object_id;
+		pub->x = obj->x;
+		pub->y = obj->y;
+		pub->designation_id = obj->designation_id;
+		pub->quantity = (w->mask[slot] & ECS_QTY) ? w->qty[slot] : INT32_MIN;
+		pub->capacity = (w->mask[slot] & ECS_CAP) ? w->capv[slot] : INT32_MIN;
+		pub->inventory_count = (w->mask[slot] & ECS_INV) ? w->inv_n[slot] : 0;
+		pub->inventory_cap = (w->mask[slot] & ECS_INV) ? ECS_INV_CAP : 0;
+		pub->account_id = (w->mask[slot] & ECS_PLAYER) ? w->account[slot] : 0;
+		if ((w->mask[slot] & (ECS_VITALS | ECS_IDENTITY)) == (ECS_VITALS | ECS_IDENTITY)) {
+			obj->agent_mark = 1;
+			obj->health = w->health[slot];
+			obj->thirst = w->thirst[slot];
+			obj->hunger = w->hunger[slot];
+			obj->actor_id = w->ident_actor[slot];
+		}
+		if (w->mask[slot] & ECS_NAME) {
+			pub->name_len = w->name_len[slot];
+			memcpy(pub->name, w->name[slot], pub->name_len);
+		}
+		nobj++;
+	}
+	if (nobj < PROTO_MAP5_OBJECT_CAP) {
+		memset(objects + nobj, 0,
+		       (size_t)(PROTO_MAP5_OBJECT_CAP - nobj) * sizeof *objects);
+		memset(pubs + nobj, 0,
+		       (size_t)(PROTO_MAP5_OBJECT_CAP - nobj) * sizeof *pubs);
+	}
+	chunk->object_count = nobj;
+	tail->sim_tick = w->sim_tick;
+	tail->pub_count = nobj;
+	nres = w->result_n;
+	if (nres > PROTO_MAP5_RESULT_CAP)
+		nres = PROTO_MAP5_RESULT_CAP;
+	tail->result_count = nres;
+	memset(results, 0, sizeof(struct proto_map5_result) * PROTO_MAP5_RESULT_CAP);
+	if (nres != 0)
+		memcpy(results, w->results, (size_t)nres * sizeof *results);
+	memcpy(results + PROTO_MAP5_RESULT_CAP, &afford_map, sizeof afford_map);
+	{
+		struct proto_map5_cargos *cargos;
+		uint32_t packs = 0;
+
+		cargos = (struct proto_map5_cargos *)((struct proto_map5_affords *)(results +
+										    PROTO_MAP5_RESULT_CAP) +
+						      1);
+		memset(cargos, 0, sizeof *cargos);
+		for (i = 0; i < w->n; i++) {
+			uint32_t slot = w->dense[i];
+			struct proto_map5_cargo_pack *pack;
+			uint32_t count;
+			uint32_t k;
+
+			if ((w->mask[slot] & ECS_PLAYER) == 0)
+				continue;
+			if (packs >= PROTO_MAP5_CARGO_PACKS)
+				break;
+			pack = &cargos->packs[packs];
+			pack->account_id = w->account[slot];
+			pack->cap = PROTO_MAP5_CARGO_CAP;
+			count = w->inv_n[slot];
+			if (count > PROTO_MAP5_CARGO_CAP)
+				count = PROTO_MAP5_CARGO_CAP;
+			pack->count = count;
+			for (k = 0; k < count; k++) {
+				struct proto_map5_cargo_item *it = &pack->items[k];
+				uint32_t item = ecs_find(w, w->inv[slot][k]);
+
+				it->object_id = w->inv[slot][k];
+				if (item == ECS_NONE) {
+					it->quantity = 1;
+					continue;
+				}
+				if (w->mask[item] & ECS_KIND)
+					it->designation_id = w->kind[item];
+				it->quantity = (w->mask[item] & ECS_QTY) ? w->qty[item] : 1;
+				if (w->mask[item] & ECS_NAME) {
+					uint16_t len = w->name_len[item];
+
+					if (len > PROTO_MAP5_NAME_MAX)
+						len = PROTO_MAP5_NAME_MAX;
+					it->name_len = len;
+					if (len != 0)
+						memcpy(it->name, w->name[item], len);
+				}
+			}
+			packs++;
+		}
+		cargos->pack_count = packs;
+	}
+}
+
+static void push_result(struct ecs_world *w, const struct proto_action *slot,
+			uint16_t code, uint32_t detail);
+
+static void emit_log(struct sim_event *ev)
+{
+	int rank;
+
+	if (ev == NULL || log_fn == NULL)
+		return;
+	rank = sim_event_rank(ev->kind);
+	if (rank <= 0)
+		return;
+	if (rank >= 3 && !trace_config)
+		return;
+	ev->rank = (uint8_t)rank;
+	log_fn(ev);
+}
+
+static void stamp_event(struct sim_event *ev, const struct ecs_world *w)
+{
+	ev->sim_tick = w->sim_tick;
+	ev->world_version = w->generation;
+}
+
+static void put_detail(struct sim_event *ev, const char *text)
+{
+	int n;
+
+	if (text == NULL)
+		return;
+	n = snprintf(ev->detail, sizeof ev->detail, "%s", text);
+	if (n > 0 && (size_t)n < sizeof ev->detail)
+		ev->have_detail = 1;
+}
+
+/* Kind of an entity that is still in the world. A missing slot or
+ * a zero designation leaves the column null. */
+static void put_target_kind(struct ecs_world *w, struct sim_event *ev, uint64_t entity)
+{
+	uint32_t slot;
+
+	if (entity == 0)
+		return;
+	slot = ecs_find(w, entity);
+	if (slot == ECS_NONE || w->kind[slot] == 0)
+		return;
+	ev->target_kind = w->kind[slot];
+	ev->have_target_kind = 1;
+}
+
+static void note_created(struct ecs_world *w, uint64_t actor, uint64_t entity, const char *why)
+{
+	struct sim_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_ENTITY_CREATED;
+	if (actor != 0) {
+		ev.actor_id = actor;
+		ev.have_actor = 1;
+	}
+	ev.entity_id = entity;
+	ev.have_entity = 1;
+	ev.target_id = entity;
+	ev.have_target = 1;
+	put_target_kind(w, &ev, entity);
+	put_detail(&ev, why);
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+static void note_destroyed(struct ecs_world *w, uint64_t actor, uint64_t entity, const char *why)
+{
+	struct sim_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_ENTITY_DESTROYED;
+	if (actor != 0) {
+		ev.actor_id = actor;
+		ev.have_actor = 1;
+	}
+	ev.entity_id = entity;
+	ev.have_entity = 1;
+	ev.target_id = entity;
+	ev.have_target = 1;
+	put_target_kind(w, &ev, entity);
+	put_detail(&ev, why);
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+static void note_released(struct ecs_world *w, uint64_t actor)
+{
+	struct sim_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_ENTITY_RELEASED;
+	ev.actor_id = actor;
+	ev.have_actor = actor != 0;
+	ev.entity_id = PROTO_PLAYER_OBJECT_BASE + actor;
+	ev.have_entity = 1;
+	ev.target_id = ev.entity_id;
+	ev.have_target = 1;
+	put_target_kind(w, &ev, ev.entity_id);
+	put_detail(&ev, "release");
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+static void note_position(struct ecs_world *w, uint64_t actor, uint64_t entity, int had,
+			  int32_t ox, int32_t oy, int32_t nx, int32_t ny)
+{
+	struct sim_event ev;
+	int n;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_POSITION_SETTLED;
+	if (actor != 0) {
+		ev.actor_id = actor;
+		ev.have_actor = 1;
+	}
+	ev.entity_id = entity;
+	ev.have_entity = 1;
+	ev.target_id = entity;
+	ev.have_target = 1;
+	put_target_kind(w, &ev, entity);
+	if (had) {
+		n = snprintf(ev.old_value, sizeof ev.old_value, "%d,%d", (int)ox, (int)oy);
+		if (n > 0 && (size_t)n < sizeof ev.old_value)
+			ev.have_old = 1;
+	}
+	n = snprintf(ev.new_value, sizeof ev.new_value, "%d,%d", (int)nx, (int)ny);
+	if (n > 0 && (size_t)n < sizeof ev.new_value)
+		ev.have_new = 1;
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+static void note_inventory(struct ecs_world *w, uint64_t actor, uint64_t entity, uint64_t target,
+			   int32_t old_qty, int32_t new_qty, const char *why)
+{
+	struct sim_event ev;
+	int n;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_INVENTORY_CHANGE;
+	if (actor != 0) {
+		ev.actor_id = actor;
+		ev.have_actor = 1;
+	}
+	ev.entity_id = entity;
+	ev.have_entity = 1;
+	if (target != 0) {
+		ev.target_id = target;
+		ev.have_target = 1;
+		put_target_kind(w, &ev, target);
+	}
+	n = snprintf(ev.old_value, sizeof ev.old_value, "%d", (int)old_qty);
+	if (n > 0 && (size_t)n < sizeof ev.old_value)
+		ev.have_old = 1;
+	n = snprintf(ev.new_value, sizeof ev.new_value, "%d", (int)new_qty);
+	if (n > 0 && (size_t)n < sizeof ev.new_value)
+		ev.have_new = 1;
+	put_detail(&ev, why);
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+static void note_vitals(struct ecs_world *w, uint64_t actor, uint32_t slot)
+{
+	struct sim_event ev;
+	int n;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_VITALS_CHANGE;
+	if (actor != 0) {
+		ev.actor_id = actor;
+		ev.have_actor = 1;
+	}
+	ev.entity_id = w->id[slot];
+	ev.have_entity = 1;
+	ev.target_id = ev.entity_id;
+	ev.have_target = 1;
+	put_target_kind(w, &ev, ev.entity_id);
+	n = snprintf(ev.new_value, sizeof ev.new_value, "%u,%u,%u", (unsigned)w->health[slot],
+		     (unsigned)w->thirst[slot], (unsigned)w->hunger[slot]);
+	if (n > 0 && (size_t)n < sizeof ev.new_value)
+		ev.have_new = 1;
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+static void note_rebuilt(uint64_t tick, uint64_t generation)
+{
+	struct sim_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_AFFORDANCE_REBUILT;
+	ev.sim_tick = tick;
+	ev.world_version = generation;
+	emit_log(&ev);
+}
+
+static const char *result_token(uint16_t code)
+{
+	if (code == (uint16_t)PROTO_RESULT_REJECTED)
+		return "rejected";
+	if (code == (uint16_t)PROTO_RESULT_NO_TARGET)
+		return "no_target";
+	if (code == (uint16_t)PROTO_RESULT_EMPTY)
+		return "empty";
+	if (code == (uint16_t)PROTO_RESULT_FULL)
+		return "full";
+	if (code == (uint16_t)PROTO_RESULT_NO_ACTOR)
+		return "no_actor";
+	if (code == (uint16_t)PROTO_RESULT_OUT_OF_RANGE)
+		return "out_of_range";
+	if (code == (uint16_t)PROTO_RESULT_NOT_AFFORDED)
+		return "not_afforded";
+	if (code == (uint16_t)PROTO_RESULT_RELEASED)
+		return "released";
+	return "rejected";
+}
+
+static void note_command(struct ecs_world *w, const struct proto_action *slot, uint16_t code)
+{
+	struct sim_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = code == (uint16_t)PROTO_RESULT_OK ? (uint16_t)SIM_EVENT_COMMAND_ACCEPTED
+						    : (uint16_t)SIM_EVENT_COMMAND_REJECTED;
+	if (slot->actor_id != 0) {
+		ev.actor_id = slot->actor_id;
+		ev.have_actor = 1;
+	}
+	ev.action_id = slot->action_id;
+	ev.have_action = 1;
+	if (slot->target_id != 0) {
+		ev.target_id = slot->target_id;
+		ev.have_target = 1;
+	}
+	if (code != (uint16_t)PROTO_RESULT_OK)
+		put_detail(&ev, result_token(code));
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+/* Drops the live account and both agent components. The body
+ * stays where it is. Nothing in a tick calls this. The test is
+ * the only caller until the C-layer uses the hook.
+ */
+static void __attribute__((unused))
+release_actor(struct ecs_world *w, uint64_t actor_id)
+{
+	uint32_t slot;
+	struct proto_action note;
+
+	slot = ecs_find_account(w, actor_id);
+	if (slot == ECS_NONE || (w->mask[slot] & ECS_PLAYER) == 0)
+		return;
+	ecs_ref_del(w->accts, ECS_ACCT_CAP, w->account[slot]);
+	w->account[slot] = 0;
+	w->gm[slot] = 0;
+	w->mask[slot] &= ~(ECS_PLAYER | ECS_VITALS | ECS_IDENTITY);
+	w->health[slot] = 0;
+	w->thirst[slot] = 0;
+	w->hunger[slot] = 0;
+	w->ident_kind[slot] = 0;
+	w->ident_singleton[slot] = 0;
+	w->caste_len[slot] = 0;
+	w->family_id[slot] = 0;
+	w->ident_actor[slot] = 0;
+	memset(w->caste[slot], 0, 32);
+	memset(&note, 0, sizeof note);
+	note.actor_id = actor_id;
+	note_released(w, actor_id);
+	push_result(w, &note, (uint16_t)PROTO_RESULT_RELEASED, 0);
+}
+
+static void push_result(struct ecs_world *w, const struct proto_action *slot,
+			uint16_t code, uint32_t detail)
+{
+	struct proto_map5_result *row;
+
+	if (w->result_n >= PROTO_MAP5_RESULT_CAP)
+		return;
+	row = &w->results[w->result_n++];
+	memset(row, 0, sizeof *row);
+	row->seq = slot->seq;
+	row->actor_id = slot->actor_id;
+	row->target_id = slot->target_id;
+	row->action_id = slot->action_id;
+	row->result_code = code;
+	row->detail = detail;
+}
+
+static void finish_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			  const struct proto_action *slot, uint16_t code, uint32_t detail)
+{
+	push_result(w, slot, code, detail);
+	project(w, chunk);
+	note_command(w, slot, code);
+}
+
+/* Result target_id names the affected account. The command's
+ * target_id stays 0. Communication closes that socket.
+ */
+static void finish_account(struct ecs_world *w, struct proto_map_chunk *chunk,
+			   const struct proto_action *slot, uint64_t account, uint16_t code)
+{
+	struct proto_action done;
+
+	done = *slot;
+	done.target_id = account;
+	finish_action(w, chunk, &done, code, 0);
+}
+
+static uint32_t player_slot(const struct ecs_world *w, uint64_t actor)
+{
+	uint32_t slot;
+
+	if (actor == 0 || actor >= PROTO_PLAYER_OBJECT_BASE)
+		return ECS_NONE;
+	slot = ecs_find_account(w, actor);
+	if (slot == ECS_NONE || (w->mask[slot] & ECS_PLAYER) == 0)
+		return ECS_NONE;
+	return slot;
+}
+
+static int tick_close(const struct proto_action *slot)
+{
+	return slot->action_id == 0 && slot->actor_id == 0 && slot->seq == 0 &&
+	       slot->target_id == 0;
+}
+
+static void step_dest(uint16_t action, int32_t *x, int32_t *y)
+{
+	if (action == PROTO_ACTION_W)
+		(*y)++;
+	else if (action == PROTO_ACTION_A)
+		(*x)--;
+	else if (action == PROTO_ACTION_S)
+		(*y)--;
+	else
+		(*x)++;
+}
+
+static void move_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			const struct proto_action *slot)
+{
+	uint32_t slot_i;
+	int32_t ox;
+	int32_t oy;
+	int32_t nx;
+	int32_t ny;
+	uint16_t code;
+	uint32_t detail;
+
+	slot_i = player_slot(w, slot->actor_id);
+	if (slot_i == ECS_NONE || (w->mask[slot_i] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	ox = w->x[slot_i];
+	oy = w->y[slot_i];
+	nx = ox;
+	ny = oy;
+	step_dest(slot->action_id, &nx, &ny);
+	if (!afford_listed(slot->actor_id, slot->action_id, 0, nx, ny)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	if (!cell_enterable(w, slot_i, nx, ny, &code, &detail)) {
+		finish_action(w, chunk, slot, code, detail);
+		return;
+	}
+	place(w, slot_i, nx, ny);
+	store_touch();
+	note_position(w, slot->actor_id, w->id[slot_i], 1, ox, oy, nx, ny);
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void harvest_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			   const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t deer;
+	uint16_t code;
+	uint64_t item_id;
+	uint32_t item;
+	int32_t old_qty;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!afford_has(slot->actor_id, (uint16_t)PROTO_ACTION_HARVEST, slot->target_id)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	deer = ecs_find(w, slot->target_id);
+	if (!harvest_ok(w, who, deer, &code)) {
+		finish_action(w, chunk, slot, code, 0);
+		return;
+	}
+	old_qty = w->qty[deer];
+	w->qty[deer]--;
+	item_id = w->next_id++;
+	item = ecs_spawn(w, item_id);
+	if (item == ECS_NONE) {
+		w->qty[deer]++;
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
+	ecs_set_kind(w, item, RULESET5_KIND_MEAT);
+	ecs_set_name(w, item, "meat", 4);
+	ecs_set_qty(w, item, 1);
+	ecs_clear_pos(w, item);
+	if (ecs_inv_add(w, who, item_id) != 0) {
+		destroy_slot(w, item);
+		w->qty[deer]++;
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
+	store_touch();
+	afford_touch();
+	note_created(w, slot->actor_id, item_id, "harvest");
+	note_inventory(w, slot->actor_id, item_id, w->id[deer], old_qty, w->qty[deer], "harvest");
+	if (w->qty[deer] == 0)
+		destroy_tree(w, deer, slot->actor_id, "harvest");
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void deposit_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			   const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t hall;
+	uint32_t item;
+	uint32_t saved;
+	uint16_t code;
+	uint64_t item_id;
+	int32_t add;
+	int32_t old_qty;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!afford_has(slot->actor_id, (uint16_t)PROTO_ACTION_DEPOSIT, slot->target_id)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	item_id = slot->target_id;
+	if (!deposit_ok(w, who, item_id, &code)) {
+		finish_action(w, chunk, slot, code, 0);
+		return;
+	}
+	if (!hall_in_range(w, who, &hall) || inv_index(w, who, item_id, &saved) != 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	item = ecs_find(w, item_id);
+	add = item_add(w, item);
+	if (ecs_inv_remove(w, who, item_id) != 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	if (ecs_inv_add(w, hall, item_id) != 0) {
+		ecs_inv_insert(w, who, saved, item_id);
+		if (inv_has(w, who, item_id))
+			finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		else
+			finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_REJECTED, 0);
+		return;
+	}
+	old_qty = (w->mask[hall] & ECS_QTY) ? w->qty[hall] : 0;
+	if (w->mask[hall] & ECS_QTY)
+		w->qty[hall] += add;
+	else
+		ecs_set_qty(w, hall, add);
+	store_touch();
+	afford_touch();
+	note_inventory(w, slot->actor_id, item_id, w->id[hall], old_qty, w->qty[hall], "deposit");
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+/* A kind-30 body placed by the store, not yet claimed by a login.
+ * The identity actor is the wire account. The cell and the object
+ * id stay when ENTER binds it.
+ */
+static uint32_t planted_body(const struct ecs_world *w, uint64_t actor_id)
+{
+	uint32_t i;
+
+	if (actor_id == 0)
+		return ECS_NONE;
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+
+		if ((w->mask[slot] & (ECS_POS | ECS_KIND | ECS_IDENTITY)) !=
+		    (ECS_POS | ECS_KIND | ECS_IDENTITY))
+			continue;
+		if (w->kind[slot] != RULESET5_KIND_PLAYER)
+			continue;
+		if (w->ident_actor[slot] != actor_id)
+			continue;
+		if (w->mask[slot] & ECS_PLAYER)
+			continue;
+		return slot;
+	}
+	return ECS_NONE;
+}
+
+static uint32_t positioned_players(const struct ecs_world *w)
+{
+	uint32_t i;
+	uint32_t n = 0;
+
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+
+		if ((w->mask[slot] & (ECS_PLAYER | ECS_POS)) == (ECS_PLAYER | ECS_POS))
+			n++;
+	}
+	return n;
+}
+
+static int take_i32(const char *s, uint16_t n, uint16_t *used, int32_t *out)
+{
+	uint16_t i = 0;
+	int neg = 0;
+	uint32_t v = 0;
+
+	if (n == 0)
+		return -1;
+	if (s[0] == '-') {
+		neg = 1;
+		i = 1;
+		if (i >= n)
+			return -1;
+	}
+	if (s[i] < '0' || s[i] > '9')
+		return -1;
+	while (i < n && s[i] >= '0' && s[i] <= '9') {
+		uint32_t d = (uint32_t)(s[i] - '0');
+
+		if (v > 214748364u || (v == 214748364u && d > (neg ? 8u : 7u)))
+			return -1;
+		v = v * 10u + d;
+		i++;
+	}
+	if (neg && v == 2147483648u)
+		*out = (int32_t)(-2147483647 - 1);
+	else if (neg)
+		*out = -(int32_t)v;
+	else
+		*out = (int32_t)v;
+	*used = i;
+	return 0;
+}
+
+/* Exact "x:<int> y:<int>". One space. Optional minus. No trailing junk. */
+static int parse_spawn(const char *s, uint16_t len, int32_t *x, int32_t *y)
+{
+	uint16_t used;
+	uint16_t i;
+
+	if (s == NULL || len < 7 || len > 64)
+		return -1;
+	if (s[0] != 'x' || s[1] != ':')
+		return -1;
+	if (take_i32(s + 2, (uint16_t)(len - 2u), &used, x) != 0)
+		return -1;
+	i = (uint16_t)(2u + used);
+	if ((uint32_t)i + 3u > len || s[i] != ' ' || s[i + 1] != 'y' || s[i + 2] != ':')
+		return -1;
+	i = (uint16_t)(i + 3u);
+	if (take_i32(s + i, (uint16_t)(len - i), &used, y) != 0)
+		return -1;
+	if ((uint16_t)(i + used) != len)
+		return -1;
+	return 0;
+}
+
+static int spawn_cell(const struct ecs_world *w, const struct proto_enter *enter, int set,
+		      int32_t *x, int32_t *y)
+{
+	int32_t sx;
+	int32_t sy;
+	uint16_t code;
+	uint32_t detail;
+
+	if (!set || enter->spawn_len == 0 || enter->spawn_len > 64)
+		return first_walkable(w, x, y);
+	if (parse_spawn(enter->spawn, enter->spawn_len, &sx, &sy) != 0)
+		return first_walkable(w, x, y);
+	if (!cell_enterable(w, ECS_NONE, sx, sy, &code, &detail))
+		return first_walkable(w, x, y);
+	*x = sx;
+	*y = sy;
+	return 1;
+}
+
+static void plant_agent(struct ecs_world *w, uint32_t slot, uint64_t actor,
+			const struct proto_enter *enter, int set)
+{
+	uint16_t kind = (uint16_t)PROTO_IDENTITY_PLAYER;
+	uint16_t caste_len = 0;
+
+	w->health[slot] = 100;
+	w->thirst[slot] = 0;
+	w->hunger[slot] = 0;
+	w->ident_actor[slot] = actor;
+	w->family_id[slot] = 0;
+	w->ident_singleton[slot] = 0;
+	w->caste_len[slot] = 0;
+	memset(w->caste[slot], 0, 32);
+	if (set) {
+		if (enter->identity_kind == PROTO_IDENTITY_PLAYER ||
+		    enter->identity_kind == PROTO_IDENTITY_AGENT ||
+		    enter->identity_kind == PROTO_IDENTITY_FAMILY)
+			kind = enter->identity_kind;
+		if (enter->actor_id != 0)
+			w->ident_actor[slot] = enter->actor_id;
+		w->family_id[slot] = enter->family_id;
+		w->ident_singleton[slot] = enter->singleton;
+		if (enter->caste_len <= 32)
+			caste_len = enter->caste_len;
+		w->caste_len[slot] = caste_len;
+		if (caste_len != 0)
+			memcpy(w->caste[slot], enter->caste, caste_len);
+	}
+	w->ident_kind[slot] = (uint8_t)kind;
+	w->mask[slot] |= ECS_VITALS | ECS_IDENTITY;
+}
+
+static void enter_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			 const struct proto_action *slot)
+{
+	uint64_t id;
+	uint32_t slot_i;
+	int32_t x;
+	int32_t y;
+	struct proto_enter entered;
+	int entered_set;
+
+	take_enter(&entered, &entered_set);
+	if (player_slot(w, slot->actor_id) != ECS_NONE) {
+		uint32_t who = player_slot(w, slot->actor_id);
+
+		w->gm[who] = slot->reserved0 == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+		return;
+	}
+	{
+		uint32_t who = planted_body(w, slot->actor_id);
+
+		if (who != ECS_NONE) {
+			if (positioned_players(w) >= afford_actor_limit) {
+				finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+				return;
+			}
+			if (ecs_set_player(w, who, slot->actor_id) != 0) {
+				finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+				return;
+			}
+			/* The planted body has no inventory component.
+			 * The creator test requires that absence. Claim
+			 * adds an empty pack.
+			 */
+			if ((w->mask[who] & ECS_INV) == 0) {
+				w->mask[who] |= ECS_INV;
+				w->inv_n[who] = 0;
+			}
+			w->gm[who] = slot->reserved0 == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+			store_touch();
+			finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+			return;
+		}
+	}
+	if (positioned_players(w) >= afford_actor_limit) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
+	if (slot->actor_id == 0 || slot->actor_id >= PROTO_PLAYER_OBJECT_BASE ||
+	    !spawn_cell(w, &entered, entered_set, &x, &y)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	id = PROTO_PLAYER_OBJECT_BASE + slot->actor_id;
+	slot_i = ecs_spawn(w, id);
+	if (slot_i == ECS_NONE || ecs_set_player(w, slot_i, slot->actor_id) != 0) {
+		if (slot_i != ECS_NONE)
+			destroy_slot(w, slot_i);
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
+	place(w, slot_i, x, y);
+	ecs_set_kind(w, slot_i, RULESET5_KIND_PLAYER);
+	ecs_set_name(w, slot_i, "player", 6);
+	plant_agent(w, slot_i, slot->actor_id, &entered, entered_set);
+	w->mask[slot_i] |= ECS_INV;
+	w->inv_n[slot_i] = 0;
+	w->gm[slot_i] = slot->reserved0 == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+	store_touch();
+	note_created(w, slot->actor_id, id, "enter");
+	note_position(w, slot->actor_id, id, 0, 0, 0, x, y);
+	note_vitals(w, slot->actor_id, slot_i);
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void leave_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			 const struct proto_action *slot)
+{
+	uint32_t who;
+	uint64_t held[ECS_INV_CAP];
+	uint32_t n;
+	uint32_t i;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	/* The role arrived with this login. A kept body is not a
+	 * game master until the next ENTER.
+	 */
+	w->gm[who] = 0;
+	/* Flush keeps the entity so the same account loads back onto
+	 * this object, at this cell, with this designation.
+	 */
+	if (persist_on) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+		return;
+	}
+	n = w->inv_n[who];
+	if (n > ECS_INV_CAP)
+		n = ECS_INV_CAP;
+	for (i = 0; i < n; i++)
+		held[i] = w->inv[who][i];
+	for (i = 0; i < n; i++) {
+		uint32_t item = ecs_find(w, held[i]);
+
+		if (item != ECS_NONE) {
+			note_destroyed(w, slot->actor_id, held[i], "leave");
+			destroy_slot(w, item);
+		}
+	}
+	note_destroyed(w, slot->actor_id, w->id[who], "leave");
+	destroy_slot(w, who);
+	store_touch();
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static int near_player(const struct ecs_world *w, uint32_t who, int32_t x, int32_t y)
+{
+	int32_t dx;
+	int32_t dy;
+
+	if ((w->mask[who] & ECS_POS) == 0)
+		return 0;
+	dx = w->x[who] - x;
+	dy = w->y[who] - y;
+	if (dx < 0)
+		dx = -dx;
+	if (dy < 0)
+		dy = -dy;
+	return dx <= 1 && dy <= 1;
+}
+
+static void kick_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t occ[4];
+	uint32_t n;
+	uint32_t i;
+	uint32_t found = ECS_NONE;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!actor_gm(w, who)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	n = ecs_at(w, slot->x, slot->y, occ, 4);
+	for (i = 0; i < n; i++) {
+		if ((w->mask[occ[i]] & ECS_PLAYER) == 0)
+			continue;
+		if (found != ECS_NONE) {
+			finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0);
+			return;
+		}
+		found = occ[i];
+	}
+	if (found == ECS_NONE) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0);
+		return;
+	}
+	finish_account(w, chunk, slot, w->account[found], (uint16_t)PROTO_RESULT_OK);
+}
+
+static void destroy_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			   const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t occ[4];
+	uint32_t n;
+	uint32_t body;
+	uint64_t account = 0;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!actor_gm(w, who)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	n = ecs_at(w, slot->x, slot->y, occ, 4);
+	if (n == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0);
+		return;
+	}
+	if (n != 1) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	body = occ[0];
+	if (w->mask[body] & ECS_PLAYER)
+		account = w->account[body];
+	destroy_tree(w, body, slot->actor_id, "destroy");
+	store_touch();
+	if (account != 0)
+		finish_account(w, chunk, slot, account, (uint16_t)PROTO_RESULT_OK);
+	else
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void create_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			  const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t kind;
+	uint16_t code;
+	uint32_t detail;
+	uint64_t id;
+	uint32_t spawned;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!actor_gm(w, who) ||
+	    !afford_has(slot->actor_id, (uint16_t)PROTO_ACTION_CREATE, slot->target_id)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	if (!cell_enterable(w, ECS_NONE, slot->x, slot->y, &code, &detail)) {
+		finish_action(w, chunk, slot, code, detail);
+		return;
+	}
+	kind = (uint32_t)slot->target_id;
+	id = w->next_id++;
+	spawned = ecs_spawn(w, id);
+	if (spawned == ECS_NONE) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
+	place(w, spawned, slot->x, slot->y);
+	ecs_set_kind(w, spawned, kind);
+	if (kind == RULESET5_KIND_DEER) {
+		ecs_set_name(w, spawned, "deer", 4);
+		ecs_set_qty(w, spawned, 5);
+		ecs_set_cap(w, spawned, 5);
+	} else {
+		ecs_set_name(w, spawned, "hall", 4);
+		ecs_set_qty(w, spawned, 0);
+		ecs_set_cap(w, spawned, 100);
+		w->mask[spawned] |= ECS_INV;
+		w->inv_n[spawned] = 0;
+	}
+	store_touch();
+	note_created(w, slot->actor_id, id, "create");
+	note_position(w, slot->actor_id, id, 0, 0, 0, slot->x, slot->y);
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void terrain_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			   const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t i;
+	uint32_t terrain;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!actor_gm(w, who) ||
+	    !afford_has(slot->actor_id, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, slot->target_id)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	terrain = (uint32_t)slot->target_id;
+	for (i = 0; i < w->cell_count; i++) {
+		if (w->cells[i].x != slot->x || w->cells[i].y != slot->y)
+			continue;
+		if (w->cells[i].terrain_id != terrain) {
+			w->cells[i].terrain_id = terrain;
+			store_touch();
+			afford_touch();
+		}
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+		return;
+	}
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0);
+}
+
+static void pickup_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			  const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t item;
+	int32_t x;
+	int32_t y;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!afford_has(slot->actor_id, (uint16_t)PROTO_ACTION_PICKUP, slot->target_id)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	item = ecs_find(w, slot->target_id);
+	if (item == ECS_NONE || (w->mask[item] & ECS_POS) == 0 || !item_kind(w, item) ||
+	    !within_one(w, who, item)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	if (w->inv_n[who] >= ECS_INV_CAP) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
+	x = w->x[item];
+	y = w->y[item];
+	ecs_clear_pos(w, item);
+	if (ecs_inv_add(w, who, slot->target_id) != 0) {
+		place(w, item, x, y);
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
+	store_touch();
+	afford_touch();
+	note_inventory(w, slot->actor_id, slot->target_id, 0, item_add(w, item), item_add(w, item),
+		      "pickup");
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void drop_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t item;
+	uint32_t terrain;
+	uint32_t occ[1];
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!afford_has(slot->actor_id, (uint16_t)PROTO_ACTION_DROP, slot->target_id)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	item = ecs_find(w, slot->target_id);
+	if (item == ECS_NONE || !item_kind(w, item) || !inv_has(w, who, slot->target_id)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	if (!near_player(w, who, slot->x, slot->y)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OUT_OF_RANGE, 0);
+		return;
+	}
+	if (!terrain_at(w, slot->x, slot->y, &terrain)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0);
+		return;
+	}
+	if (ecs_at(w, slot->x, slot->y, occ, 1) != 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	if (ecs_inv_remove(w, who, slot->target_id) != 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	place(w, item, slot->x, slot->y);
+	store_touch();
+	note_position(w, slot->actor_id, slot->target_id, 0, 0, 0, slot->x, slot->y);
+	note_inventory(w, slot->actor_id, slot->target_id, 0, item_add(w, item), item_add(w, item),
+		      "drop");
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void pause_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			 const struct proto_action *slot)
+{
+	uint32_t who;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (paused || !pause_allowed(w, who)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	paused = 1;
+	tick_blocked = 1;
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void unpause_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			   const struct proto_action *slot)
+{
+	uint32_t who;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!paused || !pause_allowed(w, who)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	paused = 0;
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static int trace_actor(struct ecs_world *w, struct proto_map_chunk *chunk,
+		       const struct proto_action *slot, uint32_t *who_out)
+{
+	uint32_t who;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return 0;
+	}
+	if (!trace_config || !actor_gm(w, who)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return 0;
+	}
+	*who_out = who;
+	return 1;
+}
+
+static const char *trace_mode_word(uint64_t mode)
+{
+	if (mode == 0)
+		return "off";
+	if (mode == 1)
+		return "on";
+	return "entity";
+}
+
+static void note_trace_mode(struct ecs_world *w, const struct proto_action *slot)
+{
+	struct sim_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_TRACE_MODE;
+	ev.actor_id = slot->actor_id;
+	ev.have_actor = 1;
+	ev.target_id = slot->target_id;
+	ev.have_target = 1;
+	ev.action_id = slot->action_id;
+	ev.have_action = 1;
+	put_detail(&ev, trace_mode_word(slot->target_id));
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+static void note_trace_target(struct ecs_world *w, const struct proto_action *slot)
+{
+	struct sim_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_TRACE_TARGET;
+	ev.actor_id = slot->actor_id;
+	ev.have_actor = 1;
+	ev.target_id = slot->target_id;
+	ev.have_target = 1;
+	ev.entity_id = slot->target_id;
+	ev.have_entity = 1;
+	put_target_kind(w, &ev, slot->target_id);
+	ev.action_id = slot->action_id;
+	ev.have_action = 1;
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+static void trace_mode_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			      const struct proto_action *slot)
+{
+	uint32_t who;
+
+	if (!trace_actor(w, chunk, slot, &who))
+		return;
+	(void)who;
+	if (slot->target_id > 2) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_REJECTED, 0);
+		return;
+	}
+	note_trace_mode(w, slot);
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void trace_target_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+				const struct proto_action *slot)
+{
+	uint32_t who;
+
+	if (!trace_actor(w, chunk, slot, &who))
+		return;
+	(void)who;
+	if (slot->target_id == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_REJECTED, 0);
+		return;
+	}
+	note_trace_target(w, slot);
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static void ruleset5_apply(void *state, const struct proto_action *slot)
+{
+	struct proto_map_chunk *chunk = state;
+
+	if (rs5 == NULL || chunk == NULL || slot == NULL)
+		return;
+	if (tick_close(slot)) {
+		uint64_t tick = rs5->sim_tick;
+		uint64_t generation = rs5->generation;
+
+		tick_latched = 0;
+		rs5->sim_tick++;
+		afford_rebuild(rs5);
+		rs5->generation++;
+		note_rebuilt(tick, generation);
+		project(rs5, chunk);
+		rs5->result_n = 0;
+		return;
+	}
+	if (!tick_latched) {
+		tick_blocked = paused;
+		tick_latched = 1;
+	}
+	/* The rest of this tick stays closed after pause or while the
+	 * tick opened paused. Unpause clears the flag for the next
+	 * publish and leaves this batch unapplied. ENTER, LEAVE, the
+	 * trace commands, and a game master's kick, destroy, create,
+	 * and modify-terrain still run.
+	 */
+	if (tick_blocked &&
+	    slot->action_id != (uint16_t)PROTO_ACTION_PAUSE &&
+	    slot->action_id != (uint16_t)PROTO_ACTION_UNPAUSE &&
+	    slot->action_id != (uint16_t)PROTO_ACTION_ENTER &&
+	    slot->action_id != (uint16_t)PROTO_ACTION_LEAVE &&
+	    slot->action_id != (uint16_t)PROTO_ACTION_TRACE_MODE &&
+	    slot->action_id != (uint16_t)PROTO_ACTION_TRACE_TARGET &&
+	    !gm_edit(slot->action_id)) {
+		finish_action(rs5, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	if (slot->action_id == PROTO_ACTION_ENTER)
+		enter_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_LEAVE)
+		leave_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_PAUSE)
+		pause_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_UNPAUSE)
+		unpause_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_W || slot->action_id == PROTO_ACTION_A ||
+		 slot->action_id == PROTO_ACTION_S || slot->action_id == PROTO_ACTION_D)
+		move_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_HARVEST)
+		harvest_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_DEPOSIT)
+		deposit_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_KICK)
+		kick_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_DESTROY)
+		destroy_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_CREATE)
+		create_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_MODIFY_TERRAIN)
+		terrain_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_PICKUP)
+		pickup_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_DROP)
+		drop_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_TRACE_MODE)
+		trace_mode_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_TRACE_TARGET)
+		trace_target_action(rs5, chunk, slot);
+	else
+		finish_action(rs5, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0);
+}
+
+static const struct proto_map5_pub *pubs_of(const struct proto_map_chunk *image,
+					   const struct proto_map5_tail **tail_out)
+{
+	const unsigned char *base = (const unsigned char *)image;
+	size_t off = sizeof *image +
+		     (size_t)image->cell_count * sizeof(struct proto_map5_cell) +
+		     (size_t)PROTO_MAP5_OBJECT_CAP * sizeof(struct proto_map_object);
+	const struct proto_map5_tail *tail = (const struct proto_map5_tail *)(base + off);
+
+	*tail_out = tail;
+	return (const struct proto_map5_pub *)(tail + 1);
+}
+
+static const struct proto_map5_affords *affords_of(const struct proto_map_chunk *image)
+{
+	const struct proto_map5_tail *tail;
+	const struct proto_map5_pub *pubs = pubs_of(image, &tail);
+	const struct proto_map5_result *results =
+		(const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+
+	(void)tail;
+	return (const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
+}
+
+static int ruleset5_legal(const struct proto_map_chunk *image, uint64_t observer_id,
+			  uint16_t *ids, uint32_t *count)
+{
+	const struct proto_map5_affords *map;
+	const struct proto_map5_afford_actor *actor = NULL;
+	uint32_t i;
+	uint32_t n;
+	uint32_t cap;
+
+	if (image == NULL || ids == NULL || count == NULL)
+		return -1;
+	if (image->magic != PROTO_MAP5_MAGIC || image->version != PROTO_MAP5_VERSION)
+		return -1;
+	map = affords_of(image);
+	if (map->actor_count > PROTO_MAP5_AFFORD_ACTORS)
+		return -1;
+	cap = *count;
+	for (i = 0; i < map->actor_count; i++) {
+		if (observer_id != 0 && map->actors[i].actor_id == observer_id) {
+			actor = &map->actors[i];
+			break;
+		}
+	}
+	if (actor == NULL) {
+		*count = 0;
+		return 0;
+	}
+	if (actor->action_count > PROTO_MAP5_AFFORD_ACTIONS)
+		return -1;
+	n = 0;
+	for (i = 0; i < actor->action_count; i++) {
+		if (actor->actions[i].target_count == 0)
+			continue;
+		if (actor->actions[i].target_count > PROTO_MAP5_AFFORD_TARGETS)
+			return -1;
+		if (n >= cap)
+			return -1;
+		ids[n++] = actor->actions[i].action_id;
+	}
+	*count = n;
+	return 0;
+}
+
+struct rs5_buf {
+	unsigned char *p;
+	size_t n;
+	size_t cap;
+};
+
+static int buf_add(struct rs5_buf *b, const void *src, size_t n)
+{
+	if (b->n + n > b->cap) {
+		size_t cap = b->cap == 0 ? 256u : b->cap;
+		unsigned char *grown;
+
+		while (cap < b->n + n) {
+			if (cap > (SIZE_MAX / 2u))
+				return -1;
+			cap *= 2u;
+		}
+		grown = realloc(b->p, cap);
+		if (grown == NULL)
+			return -1;
+		b->p = grown;
+		b->cap = cap;
+	}
+	if (n != 0)
+		memcpy(b->p + b->n, src, n);
+	b->n += n;
+	return 0;
+}
+
+static int emit_comp(struct rs5_buf *b, uint16_t type, const void *payload, uint16_t sz)
+{
+	struct proto_comp_hdr hdr;
+
+	hdr.type = type;
+	hdr.size = sz;
+	if (buf_add(b, &hdr, sizeof hdr) != 0)
+		return -1;
+	return buf_add(b, payload, sz);
+}
+
+static int emit_entity(struct rs5_buf *b, const struct ecs_world *w, uint32_t slot)
+{
+	unsigned char prefix[PROTO_OBJ5_ENTITY_BYTES];
+	uint16_t comps = 0;
+	uint16_t zero = 0;
+	int pos = (w->mask[slot] & ECS_POS) != 0;
+	int kind = (w->mask[slot] & ECS_KIND) != 0;
+	int name = (w->mask[slot] & ECS_NAME) != 0;
+	int qty = (w->mask[slot] & ECS_QTY) != 0;
+	int cap = (w->mask[slot] & ECS_CAP) != 0;
+	int inv = (w->mask[slot] & ECS_INV) != 0;
+	int player = (w->mask[slot] & ECS_PLAYER) != 0;
+	int agent = (w->mask[slot] & (ECS_VITALS | ECS_IDENTITY)) ==
+		    (ECS_VITALS | ECS_IDENTITY);
+
+	if (pos)
+		comps++;
+	if (kind)
+		comps++;
+	if (name)
+		comps++;
+	if (qty)
+		comps++;
+	if (cap)
+		comps++;
+	if (inv)
+		comps++;
+	if (player)
+		comps++;
+	if (agent)
+		comps = (uint16_t)(comps + 2u);
+	memset(prefix, 0, sizeof prefix);
+	memcpy(prefix, &w->id[slot], sizeof w->id[slot]);
+	memcpy(prefix + 8, &comps, sizeof comps);
+	memcpy(prefix + 10, &zero, sizeof zero);
+	if (buf_add(b, prefix, sizeof prefix) != 0)
+		return -1;
+	if (pos) {
+		unsigned char payload[8];
+
+		memcpy(payload, &w->x[slot], 4);
+		memcpy(payload + 4, &w->y[slot], 4);
+		if (emit_comp(b, (uint16_t)PROTO_COMP_POSITION, payload, 8) != 0)
+			return -1;
+	}
+	if (kind) {
+		uint32_t v = w->kind[slot];
+
+		if (emit_comp(b, (uint16_t)PROTO_COMP_KIND, &v, 4) != 0)
+			return -1;
+	}
+	if (name) {
+		unsigned char payload[2u + PROTO_MAP5_NAME_MAX + 3u];
+		uint16_t len = w->name_len[slot];
+		uint16_t sz;
+
+		if (len > PROTO_MAP5_NAME_MAX)
+			len = PROTO_MAP5_NAME_MAX;
+		sz = (uint16_t)((2u + len + 3u) & ~3u);
+		memset(payload, 0, sz);
+		memcpy(payload, &len, sizeof len);
+		if (len != 0)
+			memcpy(payload + 2, w->name[slot], len);
+		if (emit_comp(b, (uint16_t)PROTO_COMP_NAME, payload, sz) != 0)
+			return -1;
+	}
+	if (qty) {
+		int32_t v = w->qty[slot];
+
+		if (emit_comp(b, (uint16_t)PROTO_COMP_QUANTITY, &v, 4) != 0)
+			return -1;
+	}
+	if (cap) {
+		int32_t v = w->capv[slot];
+
+		if (emit_comp(b, (uint16_t)PROTO_COMP_CAPACITY, &v, 4) != 0)
+			return -1;
+	}
+	if (inv) {
+		unsigned char payload[4u + 8u * ECS_INV_CAP];
+		uint32_t count = w->inv_n[slot];
+		uint32_t i;
+		uint16_t sz;
+
+		if (count > ECS_INV_CAP)
+			count = ECS_INV_CAP;
+		sz = (uint16_t)(4u + count * 8u);
+		memset(payload, 0, sz);
+		memcpy(payload, &count, sizeof count);
+		for (i = 0; i < count; i++)
+			memcpy(payload + 4 + i * 8u, &w->inv[slot][i], 8);
+		if (emit_comp(b, (uint16_t)PROTO_COMP_INVENTORY, payload, sz) != 0)
+			return -1;
+	}
+	if (player) {
+		uint64_t account = w->account[slot];
+
+		if (emit_comp(b, (uint16_t)PROTO_COMP_ACCOUNT, &account, 8) != 0)
+			return -1;
+	}
+	if (agent) {
+		struct proto_comp_vitals vitals;
+		struct proto_comp_identity ident;
+
+		memset(&vitals, 0, sizeof vitals);
+		memset(&ident, 0, sizeof ident);
+		vitals.health = w->health[slot];
+		vitals.thirst = w->thirst[slot];
+		vitals.hunger = w->hunger[slot];
+		ident.kind = w->ident_kind[slot];
+		ident.singleton = w->ident_singleton[slot];
+		ident.caste_len = w->caste_len[slot];
+		ident.family_id = w->family_id[slot];
+		ident.actor_id = w->ident_actor[slot];
+		if (ident.caste_len > 32)
+			ident.caste_len = 0;
+		if (ident.caste_len != 0)
+			memcpy(ident.caste, w->caste[slot], ident.caste_len);
+		if (emit_comp(b, (uint16_t)PROTO_COMP_VITALS, &vitals,
+			      (uint16_t)sizeof vitals) != 0)
+			return -1;
+		if (emit_comp(b, (uint16_t)PROTO_COMP_IDENTITY, &ident,
+			      (uint16_t)sizeof ident) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+static void ruleset5_set_persist(int mode)
+{
+	int next;
+
+	persist_on = (mode & 1) != 0;
+	next = (mode >> 1) & 3;
+	if (next > 2)
+		next = 0;
+	pause_mode = next;
+	if (pause_mode == 0) {
+		paused = 0;
+		tick_blocked = 0;
+		tick_latched = 0;
+	}
+}
+
+static void ruleset5_save_result(int ok)
+{
+	if (!ok)
+		store_touch();
+}
+
+/* MAP5 cells currently in memory. The caller frees *bytes. */
+static int emit_cells(unsigned char **bytes, size_t *nbytes)
+{
+	struct proto_map5_chunk hdr;
+	unsigned char *buf;
+	size_t n;
+
+	n = sizeof hdr + (size_t)rs5->cell_count * sizeof(struct proto_map5_cell);
+	buf = malloc(n);
+	if (buf == NULL)
+		return -1;
+	memset(&hdr, 0, sizeof hdr);
+	hdr.magic = PROTO_MAP5_MAGIC;
+	hdr.version = (uint16_t)PROTO_MAP5_VERSION;
+	hdr.generation = rs5->generation;
+	hdr.cell_count = rs5->cell_count;
+	memcpy(buf, &hdr, sizeof hdr);
+	memcpy(buf + sizeof hdr, rs5->cells,
+	       (size_t)rs5->cell_count * sizeof(struct proto_map5_cell));
+	*bytes = buf;
+	*nbytes = n;
+	return 0;
+}
+
+/* OBJ5 entity set currently in memory, sorted by id. The caller frees *bytes. */
+static int emit_entities(unsigned char **bytes, size_t *nbytes)
+{
+	struct rs5_buf buf;
+	struct proto_obj5_chunk hdr;
+	uint32_t order[ECS_MAX];
+	uint32_t n;
+	uint32_t i;
+	uint64_t gen;
+
+	memset(&buf, 0, sizeof buf);
+	memset(&hdr, 0, sizeof hdr);
+	if (buf_add(&buf, &hdr, sizeof hdr) != 0) {
+		free(buf.p);
+		return -1;
+	}
+	n = rs5->n;
+	if (n > ECS_MAX)
+		n = ECS_MAX;
+	for (i = 0; i < n; i++)
+		order[i] = rs5->dense[i];
+	for (i = 1; i < n; i++) {
+		uint32_t slot = order[i];
+		uint32_t j = i;
+
+		while (j > 0 && rs5->id[order[j - 1u]] > rs5->id[slot]) {
+			order[j] = order[j - 1u];
+			j--;
+		}
+		order[j] = slot;
+	}
+	for (i = 0; i < n; i++) {
+		if (emit_entity(&buf, rs5, order[i]) != 0) {
+			free(buf.p);
+			return -1;
+		}
+	}
+	memset(&hdr, 0, sizeof hdr);
+	hdr.magic = PROTO_OBJ5_MAGIC;
+	hdr.version = (uint16_t)PROTO_OBJ5_VERSION;
+	hdr.entity_count = n;
+	gen = rs5->generation;
+	hdr.generation = gen > UINT32_MAX ? UINT32_MAX : (uint32_t)gen;
+	memcpy(buf.p, &hdr, sizeof hdr);
+	*bytes = buf.p;
+	*nbytes = buf.n;
+	return 0;
+}
+
+/* STR5: directory, then the cells, then the entities on an 8-byte boundary. */
+static int emit_store(unsigned char **bytes, size_t *nbytes)
+{
+	unsigned char *cells = NULL;
+	unsigned char *ents = NULL;
+	unsigned char *out;
+	size_t cells_n = 0;
+	size_t ents_n = 0;
+	size_t ent_off;
+	size_t total;
+	struct proto_store5_hdr hdr;
+	struct proto_store5_section sec[2];
+
+	if (emit_cells(&cells, &cells_n) != 0 || emit_entities(&ents, &ents_n) != 0) {
+		free(cells);
+		free(ents);
+		return -1;
+	}
+	if (cells_n > SIZE_MAX - 64u || ents_n > SIZE_MAX - 64u - cells_n) {
+		free(cells);
+		free(ents);
+		return -1;
+	}
+	ent_off = 64u + cells_n;
+	ent_off = (ent_off + 7u) & ~(size_t)7u;
+	if (ents_n > SIZE_MAX - ent_off) {
+		free(cells);
+		free(ents);
+		return -1;
+	}
+	total = ent_off + ents_n;
+	out = calloc(1, total);
+	if (out == NULL) {
+		free(cells);
+		free(ents);
+		return -1;
+	}
+	memset(&hdr, 0, sizeof hdr);
+	memset(sec, 0, sizeof sec);
+	hdr.magic = PROTO_STORE5_MAGIC;
+	hdr.version = (uint16_t)PROTO_STORE5_VERSION;
+	hdr.section_count = 2;
+	sec[0].type = (uint16_t)PROTO_STORE5_CELLS;
+	sec[0].offset = 64;
+	sec[0].length = cells_n;
+	sec[1].type = (uint16_t)PROTO_STORE5_ENTITIES;
+	sec[1].offset = ent_off;
+	sec[1].length = ents_n;
+	memcpy(out, &hdr, sizeof hdr);
+	memcpy(out + sizeof hdr, sec, sizeof sec);
+	memcpy(out + 64, cells, cells_n);
+	memcpy(out + ent_off, ents, ents_n);
+	free(cells);
+	free(ents);
+	*bytes = out;
+	*nbytes = total;
+	return 0;
+}
+
+/* One STR5 image. *bytes is NULL when persist is off or nothing
+ * has changed since the last copy. A failed build puts the dirty
+ * flag back so the next tick retries the whole file.
+ */
+static int ruleset5_save(void *state, unsigned char **bytes, size_t *nbytes)
+{
+	int store;
+
+	(void)state;
+	if (bytes == NULL || nbytes == NULL)
+		return -1;
+	*bytes = NULL;
+	*nbytes = 0;
+	if (!persist_on || rs5 == NULL)
+		return 0;
+	store = __atomic_exchange_n(&store_dirty, 0, __ATOMIC_RELAXED);
+	if (!store)
+		return 0;
+	if (emit_store(bytes, nbytes) != 0) {
+		store_touch();
+		return -1;
+	}
+	return 0;
+}
+
+static int publish_loaded(struct ecs_world *w, void **state, uint64_t *nbytes)
+{
+	unsigned char *image;
+
+	image = calloc(1, proto_map5_image_bytes(w->cell_count));
+	if (image == NULL) {
+		free(w);
+		return -1;
+	}
+	if (rs5 != NULL)
+		free(rs5);
+	rs5 = w;
+	paused = 0;
+	tick_blocked = 0;
+	tick_latched = 0;
+	afford_rebuild(w);
+	project(w, (struct proto_map_chunk *)image);
+	*state = image;
+	*nbytes = proto_map5_image_bytes(w->cell_count);
+	return 0;
+}
+
+static int build_world(const char *path, const unsigned char *map_bytes, size_t map_n,
+		       const unsigned char *obj_bytes, size_t obj_n, struct ecs_world **out)
+{
+	struct proto_map5_chunk hdr;
+	struct ecs_world *w;
+	int bad_map;
+
+	bad_map = parse_map5(map_bytes, map_n, &hdr);
+	if (bad_map != 0 ||
+	    !grid_10x10((const struct proto_map5_cell *)(map_bytes + sizeof hdr),
+			hdr.cell_count)) {
+		fprintf(stderr, "simulation: map %s: %s\n", path,
+			bad_map != 0 ? "bad image" : "not 10x10");
+		return -1;
+	}
+	w = calloc(1, sizeof *w);
+	if (w == NULL)
+		return -1;
+	ecs_init(w);
+	w->generation = hdr.generation;
+	w->cell_count = hdr.cell_count;
+	memcpy(w->cells, map_bytes + sizeof hdr,
+	       (size_t)hdr.cell_count * sizeof(struct proto_map5_cell));
+	if (parse_obj5(w, obj_bytes, obj_n) != 0) {
+		fprintf(stderr, "simulation: map %s: bad image\n", path);
+		free(w);
+		return -1;
+	}
+	__atomic_store_n(&store_dirty, 0, __ATOMIC_RELAXED);
+	*out = w;
+	return 0;
+}
+
+static int ranges_overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn)
+{
+	if (an == 0 || bn == 0)
+		return 0;
+	if (a <= b)
+		return a + an > b;
+	return b + bn > a;
+}
+
+/* STR5 sections. Both required, each once, inside the file, 8-byte
+ * aligned, and not overlapping. A byte outside the directory and
+ * the two slices is zero.
+ */
+static int split_store(const unsigned char *file, size_t n,
+		       const unsigned char **cells, size_t *cells_n,
+		       const unsigned char **ents, size_t *ents_n)
+{
+	struct proto_store5_hdr hdr;
+	struct proto_store5_section sec[2];
+	uint64_t off[2];
+	uint64_t len[2];
+	size_t dir;
+	size_t p;
+	unsigned i;
+	int seen_cells = 0;
+	int seen_ents = 0;
+
+	if (n < sizeof hdr)
+		return -1;
+	memcpy(&hdr, file, sizeof hdr);
+	if (hdr.magic != PROTO_STORE5_MAGIC || hdr.version != PROTO_STORE5_VERSION)
+		return -1;
+	if (hdr.section_count != 2 || hdr.flags != 0 || hdr.reserved != 0)
+		return -1;
+	dir = sizeof hdr + sizeof sec;
+	if (n < dir)
+		return -1;
+	memcpy(sec, file + sizeof hdr, sizeof sec);
+	for (i = 0; i < 2u; i++) {
+		if (sec[i].reserved0 != 0 || sec[i].reserved1 != 0)
+			return -1;
+		if ((sec[i].offset & 7u) != 0 || sec[i].offset < dir)
+			return -1;
+		if (sec[i].length > n || sec[i].offset > (uint64_t)n - sec[i].length)
+			return -1;
+		if (sec[i].type == (uint16_t)PROTO_STORE5_CELLS) {
+			if (seen_cells)
+				return -1;
+			seen_cells = 1;
+			*cells = file + (size_t)sec[i].offset;
+			*cells_n = (size_t)sec[i].length;
+		} else if (sec[i].type == (uint16_t)PROTO_STORE5_ENTITIES) {
+			if (seen_ents)
+				return -1;
+			seen_ents = 1;
+			*ents = file + (size_t)sec[i].offset;
+			*ents_n = (size_t)sec[i].length;
+		} else {
+			return -1;
+		}
+		off[i] = sec[i].offset;
+		len[i] = sec[i].length;
+	}
+	if (!seen_cells || !seen_ents)
+		return -1;
+	if (ranges_overlap(off[0], len[0], off[1], len[1]))
+		return -1;
+	for (p = dir; p < n; p++) {
+		int inside = 0;
+
+		for (i = 0; i < 2u; i++) {
+			if ((uint64_t)p >= off[i] && (uint64_t)p < off[i] + len[i])
+				inside = 1;
+		}
+		if (!inside && file[p] != 0)
+			return -1;
+	}
+	return 0;
+}
+
+static int ruleset5_load(const char *path, void **state, uint64_t *nbytes)
+{
+	unsigned char *file = NULL;
+	const unsigned char *cells;
+	const unsigned char *ents;
+	struct ecs_world *w = NULL;
+	size_t file_n = 0;
+	size_t cells_n = 0;
+	size_t ents_n = 0;
+
+	if (path == NULL || state == NULL || nbytes == NULL)
+		return -1;
+	*state = NULL;
+	*nbytes = 0;
+	if (read_file(path, &file, &file_n, 4) != 0)
+		return -1;
+	if (split_store(file, file_n, &cells, &cells_n, &ents, &ents_n) != 0) {
+		fprintf(stderr, "simulation: map %s: bad image\n", path);
+		free(file);
+		return -1;
+	}
+	if (build_world(path, cells, cells_n, ents, ents_n, &w) != 0) {
+		free(file);
+		return -1;
+	}
+	free(file);
+	return publish_loaded(w, state, nbytes);
+}
+
+void ruleset5_set_log(ruleset5_log_fn fn)
+{
+	log_fn = fn;
+}
+
+void ruleset5_set_trace(int on)
+{
+	trace_config = on ? 1 : 0;
+}
+
+void ruleset5_clock(uint64_t *tick, uint64_t *gen)
+{
+	if (tick == NULL || gen == NULL)
+		return;
+	if (rs5 == NULL) {
+		*tick = 0;
+		*gen = 0;
+		return;
+	}
+	*tick = rs5->sim_tick;
+	*gen = rs5->generation;
+}
+
+static const struct sim_ruleset ruleset5_export = {
+	SIM_RULESET_VERSION,
+	"ruleset5",
+	ruleset5_load,
+	ruleset5_apply,
+	ruleset5_legal,
+	ruleset5_set_persist,
+	ruleset5_save,
+	ruleset5_save_result
+};
+
+#ifdef RULESET5_TEST
+int ruleset5_test_release(void *image, uint64_t actor)
+{
+	uint32_t slot;
+
+	if (rs5 == NULL || image == NULL)
+		return -1;
+	slot = ecs_find(rs5, PROTO_PLAYER_OBJECT_BASE + actor);
+	if (slot == ECS_NONE)
+		return -1;
+	release_actor(rs5, actor);
+	project(rs5, image);
+	return ecs_find(rs5, PROTO_PLAYER_OBJECT_BASE + actor) == slot ? 0 : -1;
+}
+
+int ruleset5_test_set_qty(uint64_t object_id, int32_t qty)
+{
+	uint32_t slot;
+
+	if (rs5 == NULL)
+		return -1;
+	slot = ecs_find(rs5, object_id);
+	if (slot == ECS_NONE || (rs5->mask[slot] & ECS_QTY) == 0)
+		return -1;
+	rs5->qty[slot] = qty;
+	afford_touch();
+	return 0;
+}
+
+int ruleset5_test_give(uint64_t account, uint32_t kind, const char *name, uint16_t name_len,
+		       int32_t qty, uint64_t *out_id)
+{
+	uint32_t who;
+	uint32_t item;
+	uint64_t id;
+
+	if (rs5 == NULL || out_id == NULL || name_len > PROTO_MAP5_NAME_MAX)
+		return -1;
+	if (name_len != 0 && name == NULL)
+		return -1;
+	who = player_slot(rs5, account);
+	if (who == ECS_NONE || rs5->inv_n[who] >= ECS_INV_CAP)
+		return -1;
+	id = rs5->next_id;
+	item = ecs_spawn(rs5, id);
+	if (item == ECS_NONE)
+		return -1;
+	rs5->next_id++;
+	ecs_set_kind(rs5, item, kind);
+	ecs_set_name(rs5, item, name, name_len);
+	ecs_set_qty(rs5, item, qty);
+	ecs_clear_pos(rs5, item);
+	if (ecs_inv_add(rs5, who, id) != 0) {
+		destroy_slot(rs5, item);
+		rs5->next_id--;
+		return -1;
+	}
+	store_touch();
+	afford_touch();
+	*out_id = id;
+	return 0;
+}
+
+int ruleset5_test_place(uint32_t kind, const char *name, uint16_t name_len, int32_t x, int32_t y,
+			int32_t qty, int32_t cap, uint64_t *out_id)
+{
+	uint32_t slot;
+	uint64_t id;
+
+	if (rs5 == NULL || out_id == NULL || name_len > PROTO_MAP5_NAME_MAX)
+		return -1;
+	if (name_len != 0 && name == NULL)
+		return -1;
+	id = rs5->next_id;
+	slot = ecs_spawn(rs5, id);
+	if (slot == ECS_NONE)
+		return -1;
+	rs5->next_id++;
+	place(rs5, slot, x, y);
+	ecs_set_kind(rs5, slot, kind);
+	ecs_set_name(rs5, slot, name, name_len);
+	ecs_set_qty(rs5, slot, qty);
+	ecs_set_cap(rs5, slot, cap);
+	store_touch();
+	afford_touch();
+	*out_id = id;
+	return 0;
+}
+
+int ruleset5_test_churn_ids(void)
+{
+	uint32_t i;
+	uint32_t start;
+	uint32_t slot;
+
+	if (rs5 == NULL)
+		return -1;
+	start = rs5->n;
+	for (i = 0; i < ECS_ID_CAP; i++) {
+		slot = ecs_spawn(rs5, 100000ull + i);
+		if (slot == ECS_NONE)
+			return -1;
+		ecs_destroy(rs5, slot);
+	}
+	slot = ecs_spawn(rs5, 100000ull + ECS_ID_CAP);
+	if (slot == ECS_NONE)
+		return -1;
+	ecs_destroy(rs5, slot);
+	return rs5->n == start ? 0 : -1;
+}
+
+int ruleset5_test_set_actor_limit(uint32_t limit)
+{
+	if (limit == 0 || limit > PROTO_MAP5_AFFORD_ACTORS)
+		return -1;
+	afford_actor_limit = limit;
+	return 0;
+}
+
+int ruleset5_test_set_terrain(int32_t x, int32_t y, uint32_t terrain)
+{
+	uint32_t i;
+
+	if (rs5 == NULL)
+		return -1;
+	for (i = 0; i < rs5->cell_count; i++) {
+		if (rs5->cells[i].x == x && rs5->cells[i].y == y) {
+			rs5->cells[i].terrain_id = terrain;
+			store_touch();
+			afford_touch();
+			return 0;
+		}
+	}
+	return -1;
+}
+#endif
+
+const struct sim_ruleset *sim_ruleset5_export(void)
+{
+	return &ruleset5_export;
+}
