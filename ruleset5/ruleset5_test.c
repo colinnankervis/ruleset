@@ -4583,6 +4583,177 @@ static void check_delta(const struct sim_ruleset *rs)
 	free(image);
 }
 
+static int cap_text(char *buf, size_t cap, unsigned long long schema, unsigned long long tick,
+		    unsigned long long world, unsigned long long agent, unsigned long long expiry,
+		    const char *afford, unsigned long long target, const char *token)
+{
+	int n;
+
+	n = snprintf(buf, cap,
+		     "(:capability-request :schema-version %llu :sim-tick %llu :seq 1 "
+		     ":agent-id %llu :world-version %llu :agent-version %llu :expiry %llu "
+		     ":affordance-id %s :arguments (:target %llu) :preconditions () "
+		     ":constraints () :resume-token \"%s\" :sketch-id \"sketch\" "
+		     ":cursor \"cursor\")",
+		     schema, tick, (unsigned long long)ACCOUNT, world, agent, expiry, afford,
+		     target, token);
+	if (n < 0 || (size_t)n >= cap)
+		return -1;
+	return n;
+}
+
+static int token_is(const struct proto_map5_result *row, const char *token)
+{
+	size_t n = strlen(token);
+
+	return row->token_len == n && memcmp(row->resume_token, token, n) == 0;
+}
+
+/* ENTER bumps the world. A packet behind that counter is STALE and does
+ * not move. Schema 99 and a head of eval do not move. A current move-to
+ * takes one cardinal step and echoes the token as a RESULT.
+ */
+static void check_capability(const struct sim_ruleset *rs)
+{
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	struct proto_map_chunk *chunk;
+	const struct proto_map5_pub *self;
+	const struct proto_map5_result *row;
+	struct proto_action slot;
+	char text[512];
+	int n;
+	int32_t px;
+	int32_t py;
+	uint64_t world;
+	uint64_t agent;
+	uint64_t tick;
+	const char *stale_tok = "stale-token";
+	const char *schema_tok = "schema-token";
+	const char *step_tok = "step-token";
+
+	if (rs->load(STORE_PATH, &image, &nbytes) != 0) {
+		expect(0, "capability load");
+		return;
+	}
+	chunk = image;
+	ticks = 0;
+	base_gen = chunk->generation;
+	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	self = pub_account(chunk, ACCOUNT);
+	expect(self != NULL, "capability body");
+	if (self == NULL) {
+		free(image);
+		return;
+	}
+	world = tail_of(chunk)->world_version;
+	agent = self->agent_version;
+	tick = tail_of(chunk)->sim_tick;
+	px = self->x;
+	py = self->y;
+	expect(world > 0, "enter bumped world");
+	expect(agent >= 1u, "enter bumped agent");
+	expect(tick == 1u, "enter sim_tick");
+
+	n = cap_text(text, sizeof text, 1, tick, 0, agent, tick + 8u, "move-to", 1, stale_tok);
+	expect(n > 0, "stale packet");
+	memset(&slot, 0, sizeof slot);
+	slot.seq = seq_next++;
+	slot.actor_id = ACCOUNT;
+	slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+	ruleset5_apply_capability(image, &slot, (const uint8_t *)text, (uint32_t)n);
+	close_tick(rs, image);
+	self = pub_account(chunk, ACCOUNT);
+	expect(tail_of(chunk)->result_count >= 1, "stale result");
+	if (self == NULL || tail_of(chunk)->result_count < 1) {
+		free(image);
+		return;
+	}
+	row = &results_of(chunk)[tail_of(chunk)->result_count - 1u];
+	expect(self->x == px && self->y == py, "stale stays");
+	expect(row->reserved1 == 1u, "stale flag");
+	expect(row->result_code == (uint16_t)PROTO_VIEW_REJECT_STALE, "stale reason");
+	expect(token_is(row, stale_tok), "stale token");
+
+	world = tail_of(chunk)->world_version;
+	agent = self->agent_version;
+	tick = tail_of(chunk)->sim_tick;
+	n = cap_text(text, sizeof text, 99, tick, world, agent, tick + 8u, "move-to", 1, schema_tok);
+	expect(n > 0, "schema packet");
+	memset(&slot, 0, sizeof slot);
+	slot.seq = seq_next++;
+	slot.actor_id = ACCOUNT;
+	slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+	ruleset5_apply_capability(image, &slot, (const uint8_t *)text, (uint32_t)n);
+	close_tick(rs, image);
+	self = pub_account(chunk, ACCOUNT);
+	expect(tail_of(chunk)->result_count >= 1, "schema result");
+	if (self == NULL || tail_of(chunk)->result_count < 1) {
+		free(image);
+		return;
+	}
+	row = &results_of(chunk)[tail_of(chunk)->result_count - 1u];
+	expect(self->x == px && self->y == py, "schema stays");
+	expect(row->reserved1 == 1u, "schema flag");
+	expect(row->result_code == (uint16_t)PROTO_VIEW_REJECT_BAD_SCHEMA, "schema reason");
+	expect(token_is(row, schema_tok), "schema token");
+
+	{
+		const char *ev = "(eval (something))";
+
+		memset(&slot, 0, sizeof slot);
+		slot.seq = seq_next++;
+		slot.actor_id = ACCOUNT;
+		slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+		ruleset5_apply_capability(image, &slot, (const uint8_t *)ev, (uint32_t)strlen(ev));
+	}
+	close_tick(rs, image);
+	self = pub_account(chunk, ACCOUNT);
+	expect(tail_of(chunk)->result_count >= 1, "eval result");
+	if (self == NULL || tail_of(chunk)->result_count < 1) {
+		free(image);
+		return;
+	}
+	row = &results_of(chunk)[tail_of(chunk)->result_count - 1u];
+	expect(self->x == px && self->y == py, "eval stays");
+	expect(row->reserved1 == 1u, "eval flag");
+	expect(row->result_code == (uint16_t)PROTO_VIEW_REJECT_BAD_FIELD, "eval reason");
+	expect(row->token_len == 0, "eval token");
+
+	world = tail_of(chunk)->world_version;
+	agent = self->agent_version;
+	tick = tail_of(chunk)->sim_tick;
+	n = cap_text(text, sizeof text, 1, tick, world, agent, tick + 8u, "move-to", 1, step_tok);
+	expect(n > 0, "step packet");
+	memset(&slot, 0, sizeof slot);
+	slot.seq = seq_next++;
+	slot.actor_id = ACCOUNT;
+	slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+	ruleset5_apply_capability(image, &slot, (const uint8_t *)text, (uint32_t)n);
+	close_tick(rs, image);
+	self = pub_account(chunk, ACCOUNT);
+	expect(tail_of(chunk)->result_count >= 1, "step result");
+	if (self == NULL || tail_of(chunk)->result_count < 1) {
+		free(image);
+		return;
+	}
+	row = &results_of(chunk)[tail_of(chunk)->result_count - 1u];
+	expect(self != NULL, "step body");
+	expect(self != NULL && (self->x != px || self->y != py), "step moved");
+	expect(self != NULL && ((self->x == px && (self->y == py + 1 || self->y == py - 1)) ||
+				 (self->y == py && (self->x == px + 1 || self->x == px - 1))),
+	       "step is one cardinal");
+	expect(row->reserved1 == 0u, "step is a result");
+	expect(row->result_code == (uint16_t)PROTO_RESULT_OK, "step ok");
+	expect(token_is(row, step_tok), "step token");
+	expect(row->action_id == (uint16_t)PROTO_ACTION_W ||
+		       row->action_id == (uint16_t)PROTO_ACTION_A ||
+		       row->action_id == (uint16_t)PROTO_ACTION_S ||
+		       row->action_id == (uint16_t)PROTO_ACTION_D,
+	       "step action");
+	free(image);
+}
+
 int main(void)
 {
 	const struct sim_ruleset *rs = sim_ruleset5_export();
@@ -4611,6 +4782,7 @@ int main(void)
 	check_token(rs);
 	check_versions(rs);
 	check_delta(rs);
+	check_capability(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d checks failed\n", fails);
 		return 1;

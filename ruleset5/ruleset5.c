@@ -3116,6 +3116,682 @@ static void trace_target_action(struct ecs_world *w, struct proto_map_chunk *chu
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
 
+/* Capability-request annex. Bytes are classified. No symbol is called. */
+
+#define CAP_DEPTH_MAX 8
+
+struct cap_src {
+	const uint8_t *p;
+	uint32_t n;
+	uint32_t i;
+	int depth;
+	int bad;
+};
+
+struct cap_form {
+	int schema_set;
+	int tick_set;
+	int seq_set;
+	int agent_set;
+	int world_set;
+	int aver_set;
+	int expiry_set;
+	int afford_set;
+	int args_set;
+	int pre_set;
+	int con_set;
+	int token_set;
+	int sketch_set;
+	int cursor_set;
+	int target_set;
+	int afford; /* 1 move-to, 2 harvest, 3 deposit, 0 other symbol */
+	uint64_t schema;
+	uint64_t sim_tick;
+	uint64_t seq;
+	uint64_t agent_id;
+	uint64_t world_version;
+	uint64_t agent_version;
+	uint64_t expiry;
+	uint64_t target;
+	char token[PROTO_RESUME_TOKEN_MAX];
+	uint16_t token_len;
+};
+
+static int cap_sym_char(uint8_t c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':' || c == '/';
+}
+
+static int cap_forbidden(int c)
+{
+	return c == '.' || c == '\'' || c == '`' || c == ',' || c == '#' || c == ';';
+}
+
+static void cap_ws(struct cap_src *in)
+{
+	while (in->i < in->n) {
+		uint8_t c = in->p[in->i];
+
+		if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
+			break;
+		in->i++;
+	}
+}
+
+static int cap_peek(struct cap_src *in)
+{
+	cap_ws(in);
+	if (in->i >= in->n)
+		return -1;
+	return in->p[in->i];
+}
+
+/* 0 stored. 1 longer than the buffer, consumed. -1 not a symbol. */
+static int cap_symbol(struct cap_src *in, char *buf, uint32_t cap)
+{
+	uint32_t n = 0;
+	int c;
+
+	c = cap_peek(in);
+	if (c < 0 || !cap_sym_char((uint8_t)c))
+		return -1;
+	while (in->i < in->n && cap_sym_char(in->p[in->i])) {
+		if (buf != NULL && n + 1u < cap)
+			buf[n] = (char)in->p[in->i];
+		n++;
+		in->i++;
+	}
+	if (buf == NULL || n + 1u >= cap)
+		return 1;
+	buf[n] = 0;
+	return 0;
+}
+
+static int cap_u64(struct cap_src *in, uint64_t *out)
+{
+	uint64_t v = 0;
+	int any = 0;
+	int c;
+
+	c = cap_peek(in);
+	if (c < '0' || c > '9')
+		return -1;
+	while (in->i < in->n) {
+		uint8_t ch = in->p[in->i];
+		uint64_t d;
+
+		if (ch < '0' || ch > '9')
+			break;
+		d = (uint64_t)(ch - '0');
+		if (v > (UINT64_MAX - d) / 10u)
+			return -1;
+		v = v * 10u + d;
+		any = 1;
+		in->i++;
+	}
+	if (!any)
+		return -1;
+	*out = v;
+	return 0;
+}
+
+/* store copies at most PROTO_RESUME_TOKEN_MAX bytes. *len is the real length. */
+static int cap_string(struct cap_src *in, char *buf, uint16_t *len, int store)
+{
+	uint32_t n = 0;
+	int c;
+
+	c = cap_peek(in);
+	if (c != '"')
+		return -1;
+	in->i++;
+	while (in->i < in->n) {
+		uint8_t ch = in->p[in->i++];
+
+		if (ch == '\\')
+			return -1;
+		if (ch == '"') {
+			if (len != NULL)
+				*len = (uint16_t)n;
+			return 0;
+		}
+		if (store && buf != NULL && n < PROTO_RESUME_TOKEN_MAX)
+			buf[n] = (char)ch;
+		n++;
+		if (n > PROTO_CAPABILITY_MAX)
+			return -1;
+	}
+	return -1;
+}
+
+static void cap_skip_value(struct cap_src *in);
+
+static void cap_skip_list(struct cap_src *in)
+{
+	int c;
+
+	if (in->bad)
+		return;
+	c = cap_peek(in);
+	if (c != '(') {
+		in->bad = 1;
+		return;
+	}
+	in->i++;
+	in->depth++;
+	if (in->depth > CAP_DEPTH_MAX) {
+		in->bad = 1;
+		return;
+	}
+	for (;;) {
+		if (in->bad)
+			return;
+		c = cap_peek(in);
+		if (c < 0) {
+			in->bad = 1;
+			return;
+		}
+		if (c == ')') {
+			in->i++;
+			in->depth--;
+			return;
+		}
+		cap_skip_value(in);
+	}
+}
+
+static void cap_skip_value(struct cap_src *in)
+{
+	int c;
+
+	if (in->bad)
+		return;
+	c = cap_peek(in);
+	if (c < 0 || c == ')' || cap_forbidden(c)) {
+		in->bad = 1;
+		return;
+	}
+	if (c == '(') {
+		cap_skip_list(in);
+		return;
+	}
+	if (c == '"') {
+		if (cap_string(in, NULL, NULL, 0) != 0)
+			in->bad = 1;
+		return;
+	}
+	if (c >= '0' && c <= '9') {
+		uint64_t v;
+
+		if (cap_u64(in, &v) != 0)
+			in->bad = 1;
+		return;
+	}
+	if (cap_sym_char((uint8_t)c)) {
+		if (cap_symbol(in, NULL, 0) < 0)
+			in->bad = 1;
+		return;
+	}
+	in->bad = 1;
+}
+
+static int cap_one_int(struct cap_src *in, int *flag, uint64_t *dst)
+{
+	if (*flag) {
+		in->bad = 1;
+		return -1;
+	}
+	if (cap_u64(in, dst) != 0) {
+		in->bad = 1;
+		return -1;
+	}
+	*flag = 1;
+	return 0;
+}
+
+static int cap_arguments(struct cap_src *in, struct cap_form *form)
+{
+	int c;
+
+	c = cap_peek(in);
+	if (c != '(') {
+		in->bad = 1;
+		return -1;
+	}
+	in->i++;
+	in->depth++;
+	if (in->depth > CAP_DEPTH_MAX) {
+		in->bad = 1;
+		return -1;
+	}
+	for (;;) {
+		char key[64];
+		int rc;
+
+		if (in->bad)
+			return -1;
+		c = cap_peek(in);
+		if (c < 0) {
+			in->bad = 1;
+			return -1;
+		}
+		if (c == ')') {
+			in->i++;
+			in->depth--;
+			return 0;
+		}
+		rc = cap_symbol(in, key, sizeof key);
+		if (rc < 0) {
+			in->bad = 1;
+			return -1;
+		}
+		if (rc > 0) {
+			cap_skip_value(in);
+			continue;
+		}
+		if (strcmp(key, ":target") == 0) {
+			if (cap_one_int(in, &form->target_set, &form->target) != 0)
+				return -1;
+			continue;
+		}
+		cap_skip_value(in);
+	}
+}
+
+static int cap_bind(struct cap_src *in, struct cap_form *form, const char *key)
+{
+	if (strcmp(key, ":schema-version") == 0)
+		return cap_one_int(in, &form->schema_set, &form->schema);
+	if (strcmp(key, ":sim-tick") == 0)
+		return cap_one_int(in, &form->tick_set, &form->sim_tick);
+	if (strcmp(key, ":seq") == 0)
+		return cap_one_int(in, &form->seq_set, &form->seq);
+	if (strcmp(key, ":agent-id") == 0)
+		return cap_one_int(in, &form->agent_set, &form->agent_id);
+	if (strcmp(key, ":world-version") == 0)
+		return cap_one_int(in, &form->world_set, &form->world_version);
+	if (strcmp(key, ":agent-version") == 0)
+		return cap_one_int(in, &form->aver_set, &form->agent_version);
+	if (strcmp(key, ":expiry") == 0)
+		return cap_one_int(in, &form->expiry_set, &form->expiry);
+	if (strcmp(key, ":affordance-id") == 0) {
+		char sym[64];
+		int rc;
+
+		if (form->afford_set) {
+			in->bad = 1;
+			return -1;
+		}
+		rc = cap_symbol(in, sym, sizeof sym);
+		if (rc != 0) {
+			in->bad = 1;
+			return -1;
+		}
+		form->afford_set = 1;
+		if (strcmp(sym, "move-to") == 0)
+			form->afford = 1;
+		else if (strcmp(sym, "harvest") == 0)
+			form->afford = 2;
+		else if (strcmp(sym, "deposit") == 0)
+			form->afford = 3;
+		else
+			form->afford = 0;
+		return 0;
+	}
+	if (strcmp(key, ":arguments") == 0) {
+		if (form->args_set) {
+			in->bad = 1;
+			return -1;
+		}
+		if (cap_arguments(in, form) != 0)
+			return -1;
+		form->args_set = 1;
+		return 0;
+	}
+	if (strcmp(key, ":preconditions") == 0 || strcmp(key, ":constraints") == 0) {
+		int *flag = strcmp(key, ":preconditions") == 0 ? &form->pre_set : &form->con_set;
+
+		if (*flag) {
+			in->bad = 1;
+			return -1;
+		}
+		cap_skip_list(in);
+		if (in->bad)
+			return -1;
+		*flag = 1;
+		return 0;
+	}
+	if (strcmp(key, ":resume-token") == 0) {
+		if (form->token_set) {
+			in->bad = 1;
+			return -1;
+		}
+		if (cap_string(in, form->token, &form->token_len, 1) != 0) {
+			in->bad = 1;
+			return -1;
+		}
+		form->token_set = 1;
+		return 0;
+	}
+	if (strcmp(key, ":sketch-id") == 0 || strcmp(key, ":cursor") == 0) {
+		int *flag = strcmp(key, ":sketch-id") == 0 ? &form->sketch_set : &form->cursor_set;
+
+		if (*flag) {
+			in->bad = 1;
+			return -1;
+		}
+		if (cap_string(in, NULL, NULL, 0) != 0) {
+			in->bad = 1;
+			return -1;
+		}
+		*flag = 1;
+		return 0;
+	}
+	cap_skip_value(in);
+	return in->bad ? -1 : 0;
+}
+
+static int cap_complete(const struct cap_form *form)
+{
+	return form->schema_set && form->tick_set && form->seq_set && form->agent_set &&
+	       form->world_set && form->aver_set && form->expiry_set && form->afford_set &&
+	       form->args_set && form->target_set && form->pre_set && form->con_set &&
+	       form->sketch_set && form->cursor_set;
+}
+
+/* 0 is this packet. -1 is not. A partial form may already hold a token. */
+static int cap_parse(const uint8_t *bytes, uint32_t n, struct cap_form *form)
+{
+	struct cap_src in;
+	char head[64];
+	int c;
+
+	memset(&in, 0, sizeof in);
+	in.p = bytes;
+	in.n = n;
+	c = cap_peek(&in);
+	if (c != '(')
+		return -1;
+	in.i++;
+	in.depth = 1;
+	if (in.depth > CAP_DEPTH_MAX)
+		return -1;
+	/* The wire head is the keyword :capability-request. eval is not a call. */
+	if (cap_symbol(&in, head, sizeof head) != 0 || strcmp(head, ":capability-request") != 0)
+		return -1;
+	for (;;) {
+		char key[64];
+		int rc;
+
+		c = cap_peek(&in);
+		if (c < 0)
+			return -1;
+		if (c == ')') {
+			in.i++;
+			in.depth--;
+			break;
+		}
+		rc = cap_symbol(&in, key, sizeof key);
+		if (rc != 0)
+			return -1;
+		if (cap_bind(&in, form, key) != 0)
+			return -1;
+	}
+	if (cap_peek(&in) >= 0)
+		return -1;
+	return 0;
+}
+
+static void cap_reject(struct ecs_world *w, const struct proto_action *slot, uint16_t reason,
+		       const char *token, uint16_t token_len)
+{
+	struct proto_action note;
+	struct proto_map5_result *row;
+	uint32_t before;
+	uint16_t copy_n;
+
+	memset(&note, 0, sizeof note);
+	note.seq = slot->seq;
+	note.actor_id = slot->actor_id;
+	note.action_id = slot->action_id;
+	copy_n = token_len;
+	if (copy_n > PROTO_RESUME_TOKEN_MAX)
+		copy_n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
+	note.token_len = copy_n;
+	if (copy_n != 0 && token != NULL)
+		memcpy(note.resume_token, token, copy_n);
+	before = w->result_n;
+	push_result(w, &note, reason, 0);
+	if (w->result_n == before)
+		return;
+	row = &w->results[w->result_n - 1u];
+	row->reserved1 = 1;
+	row->token_len = token_len;
+}
+
+static void cap_fail_field(struct ecs_world *w, const struct proto_action *slot,
+			   const struct cap_form *form)
+{
+	int echo = form->token_set && form->token_len >= 1 &&
+		   form->token_len <= PROTO_RESUME_TOKEN_MAX;
+
+	cap_reject(w, slot, (uint16_t)PROTO_VIEW_REJECT_BAD_FIELD, echo ? form->token : NULL,
+		   echo ? form->token_len : 0);
+}
+
+static void cap_reject_form(struct ecs_world *w, const struct proto_action *slot, uint16_t reason,
+			    const struct cap_form *form)
+{
+	if (form->token_set)
+		cap_reject(w, slot, reason, form->token, form->token_len);
+	else
+		cap_reject(w, slot, reason, NULL, 0);
+}
+
+static int cap_cheby(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+{
+	int32_t dx = x0 > x1 ? x0 - x1 : x1 - x0;
+	int32_t dy = y0 > y1 ? y0 - y1 : y1 - y0;
+
+	return dx > dy ? (int)dx : (int)dy;
+}
+
+/* 1 already in range. 0 one cardinal in *action. 2 no step. */
+static int cap_toward(struct ecs_world *w, uint32_t self, int32_t tx, int32_t ty,
+		      uint16_t *action)
+{
+	int32_t sx = w->x[self];
+	int32_t sy = w->y[self];
+	int parent[RULESET5_SIDE * RULESET5_SIDE];
+	int queue[RULESET5_SIDE * RULESET5_SIDE];
+	int qh = 0;
+	int qt = 0;
+	int start;
+	int found = -1;
+	static const int dxs[4] = {0, -1, 0, 1};
+	static const int dys[4] = {1, 0, -1, 0};
+	static const uint16_t acts[4] = {
+		(uint16_t)PROTO_ACTION_W, (uint16_t)PROTO_ACTION_A,
+		(uint16_t)PROTO_ACTION_S, (uint16_t)PROTO_ACTION_D
+	};
+
+	if (cap_cheby(sx, sy, tx, ty) <= 1)
+		return 1;
+	if (sx < 0 || sy < 0 || sx >= RULESET5_SIDE || sy >= RULESET5_SIDE)
+		return 2;
+	start = (int)sy * RULESET5_SIDE + (int)sx;
+	memset(parent, 0xff, sizeof parent);
+	parent[start] = start;
+	queue[qt++] = start;
+	while (qh < qt) {
+		int cur = queue[qh++];
+		int cx = cur % RULESET5_SIDE;
+		int cy = cur / RULESET5_SIDE;
+		int d;
+
+		if (cur != start && cap_cheby(cx, cy, tx, ty) <= 1) {
+			found = cur;
+			break;
+		}
+		for (d = 0; d < 4; d++) {
+			int nx = cx + dxs[d];
+			int ny = cy + dys[d];
+			int ni;
+			uint16_t code;
+			uint32_t detail;
+
+			if (nx < 0 || ny < 0 || nx >= RULESET5_SIDE || ny >= RULESET5_SIDE)
+				continue;
+			ni = ny * RULESET5_SIDE + nx;
+			if (parent[ni] != -1)
+				continue;
+			if (!cell_enterable(w, self, nx, ny, &code, &detail))
+				continue;
+			parent[ni] = cur;
+			queue[qt++] = ni;
+		}
+	}
+	if (found < 0)
+		return 2;
+	{
+		int cur = found;
+		int prev = parent[cur];
+		int guard = 0;
+
+		while (prev != start && guard++ < RULESET5_SIDE * RULESET5_SIDE) {
+			cur = prev;
+			prev = parent[cur];
+		}
+		if (prev != start)
+			return 2;
+		{
+			int dx = (cur % RULESET5_SIDE) - (int)sx;
+			int dy = (cur / RULESET5_SIDE) - (int)sy;
+			int d;
+
+			for (d = 0; d < 4; d++) {
+				if (dxs[d] == dx && dys[d] == dy) {
+					*action = acts[d];
+					return 0;
+				}
+			}
+		}
+	}
+	return 2;
+}
+
+static void cap_note(struct proto_action *act, const struct proto_action *slot,
+		     const struct cap_form *form)
+{
+	memset(act, 0, sizeof *act);
+	act->seq = slot->seq;
+	act->actor_id = slot->actor_id;
+	act->action_id = slot->action_id;
+	act->token_len = form->token_len;
+	if (form->token_len != 0)
+		memcpy(act->resume_token, form->token, form->token_len);
+}
+
+static void cap_move(struct ecs_world *w, struct proto_map_chunk *chunk,
+		     const struct proto_action *slot, const struct cap_form *form)
+{
+	struct proto_action act;
+	uint32_t self;
+	uint32_t tgt;
+	uint16_t step = 0;
+	int reach;
+
+	cap_note(&act, slot, form);
+	act.target_id = form->target;
+	self = player_slot(w, slot->actor_id);
+	if (self == ECS_NONE || (w->mask[self] & ECS_POS) == 0) {
+		finish_action(w, chunk, &act, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	tgt = ecs_find(w, form->target);
+	if (tgt == ECS_NONE || (w->mask[tgt] & ECS_POS) == 0) {
+		finish_action(w, chunk, &act, (uint16_t)PROTO_RESULT_NO_TARGET, 0);
+		return;
+	}
+	reach = cap_toward(w, self, w->x[tgt], w->y[tgt], &step);
+	if (reach == 1) {
+		finish_action(w, chunk, &act, (uint16_t)PROTO_RESULT_OK, 0);
+		return;
+	}
+	if (reach != 0) {
+		finish_action(w, chunk, &act, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	act.action_id = step;
+	act.x = 0;
+	act.y = 0;
+	move_action(w, chunk, &act);
+}
+
+void ruleset5_apply_capability(void *state, const struct proto_action *slot,
+			       const uint8_t *bytes, uint32_t nbytes)
+{
+	struct proto_map_chunk *chunk = state;
+	struct cap_form form;
+	struct proto_action act;
+	uint32_t who;
+
+	if (rs5 == NULL || chunk == NULL || slot == NULL)
+		return;
+	if (!tick_latched) {
+		tick_blocked = paused;
+		tick_latched = 1;
+	}
+	memset(&form, 0, sizeof form);
+	if (!proto_capability_bytes_ok(bytes, nbytes) || cap_parse(bytes, nbytes, &form) != 0 ||
+	    !cap_complete(&form)) {
+		cap_fail_field(rs5, slot, &form);
+		return;
+	}
+	if (form.schema != 1u) {
+		cap_reject_form(rs5, slot, (uint16_t)PROTO_VIEW_REJECT_BAD_SCHEMA, &form);
+		return;
+	}
+	if (form.expiry <= rs5->sim_tick) {
+		cap_reject_form(rs5, slot, (uint16_t)PROTO_VIEW_REJECT_EXPIRED, &form);
+		return;
+	}
+	who = player_slot(rs5, slot->actor_id);
+	if (form.world_version < rs5->world_version ||
+	    (who != ECS_NONE && form.agent_version < rs5->agent_version[who])) {
+		cap_reject_form(rs5, slot, (uint16_t)PROTO_VIEW_REJECT_STALE, &form);
+		return;
+	}
+	if (form.afford == 0) {
+		cap_reject_form(rs5, slot, (uint16_t)PROTO_VIEW_REJECT_UNKNOWN, &form);
+		return;
+	}
+	if (!form.token_set || form.token_len < 1 || form.token_len > PROTO_RESUME_TOKEN_MAX) {
+		cap_reject_form(rs5, slot, (uint16_t)PROTO_VIEW_REJECT_BAD_FIELD, &form);
+		return;
+	}
+	if (tick_blocked) {
+		cap_note(&act, slot, &form);
+		finish_action(rs5, chunk, &act, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	if (form.afford == 1) {
+		cap_move(rs5, chunk, slot, &form);
+		return;
+	}
+	cap_note(&act, slot, &form);
+	act.action_id = form.afford == 2 ? (uint16_t)PROTO_ACTION_HARVEST
+					 : (uint16_t)PROTO_ACTION_DEPOSIT;
+	act.target_id = form.target;
+	act.x = 0;
+	act.y = 0;
+	if (form.afford == 2)
+		harvest_action(rs5, chunk, &act);
+	else
+		deposit_action(rs5, chunk, &act);
+}
+
 static void ruleset5_apply(void *state, const struct proto_action *slot)
 {
 	struct proto_map_chunk *chunk = state;
