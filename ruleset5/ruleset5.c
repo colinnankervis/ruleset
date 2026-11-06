@@ -1278,7 +1278,7 @@ static void emit_log(struct sim_event *ev)
 static void stamp_event(struct sim_event *ev, const struct ecs_world *w)
 {
 	ev->sim_tick = w->sim_tick;
-	ev->world_version = w->generation;
+	ev->world_version = w->world_version;
 }
 
 static void put_detail(struct sim_event *ev, const char *text)
@@ -1455,14 +1455,14 @@ static void note_vitals(struct ecs_world *w, uint64_t actor, uint32_t slot)
 	emit_log(&ev);
 }
 
-static void note_rebuilt(uint64_t tick, uint64_t generation)
+static void note_rebuilt(uint64_t tick, uint64_t world_version)
 {
 	struct sim_event ev;
 
 	memset(&ev, 0, sizeof ev);
 	ev.kind = (uint16_t)SIM_EVENT_AFFORDANCE_REBUILT;
 	ev.sim_tick = tick;
-	ev.world_version = generation;
+	ev.world_version = world_version;
 	emit_log(&ev);
 }
 
@@ -2439,13 +2439,12 @@ static void ruleset5_apply(void *state, const struct proto_action *slot)
 		return;
 	if (tick_close(slot)) {
 		uint64_t tick = rs5->sim_tick;
-		uint64_t generation = rs5->generation;
 
 		tick_latched = 0;
 		rs5->sim_tick++;
 		afford_rebuild(rs5);
 		rs5->generation++;
-		note_rebuilt(tick, generation);
+		note_rebuilt(tick, rs5->world_version);
 		project(rs5, chunk);
 		rs5->result_n = 0;
 		return;
@@ -3094,17 +3093,21 @@ void ruleset5_set_trace(int on)
 	trace_config = on ? 1 : 0;
 }
 
-void ruleset5_clock(uint64_t *tick, uint64_t *gen)
+void ruleset5_clock(uint64_t *tick, uint64_t *gen, uint64_t *world)
 {
 	if (tick == NULL || gen == NULL)
 		return;
 	if (rs5 == NULL) {
 		*tick = 0;
 		*gen = 0;
+		if (world != NULL)
+			*world = 0;
 		return;
 	}
 	*tick = rs5->sim_tick;
 	*gen = rs5->generation;
+	if (world != NULL)
+		*world = rs5->world_version;
 }
 
 static const struct sim_ruleset ruleset5_export = {

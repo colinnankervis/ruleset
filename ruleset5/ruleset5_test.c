@@ -3402,7 +3402,7 @@ static int row_is(uint32_t i, uint16_t kind)
 
 static int at_close(const struct sim_event *ev)
 {
-	return ev->sim_tick + 1u == ticks && ev->world_version + 1u == base_gen + ticks;
+	return ev->sim_tick + 1u == ticks;
 }
 
 static uint16_t listed_step(const struct sim_ruleset *rs, const struct proto_map_chunk *image)
@@ -3504,6 +3504,8 @@ static void check_log(const struct sim_ruleset *rs)
 	int32_t dy = 0;
 	uint32_t objects = 0;
 	uint16_t step;
+	uint64_t world_before;
+	const struct proto_map5_tail *ver_tail;
 	int ready = 0;
 
 	check_ranks();
@@ -3529,12 +3531,18 @@ static void check_log(const struct sim_ruleset *rs)
 	ruleset5_set_log(capture_log);
 	ruleset5_set_trace(0);
 	log_n = 0;
+	ver_tail = tail_of(chunk);
+	world_before = ver_tail->world_version;
 	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	ver_tail = tail_of(chunk);
 	expect(log_n == 1 && row_is(0, (uint16_t)SIM_EVENT_ENTITY_CREATED) &&
 		       log_rows[0].have_detail && strcmp(log_rows[0].detail, "enter") == 0 &&
 		       log_rows[0].have_target_kind && log_rows[0].target_kind == 30u &&
 		       at_close(&log_rows[0]),
 	       "enter is the coarse row");
+	expect(log_rows[0].world_version > world_before &&
+		       log_rows[0].world_version == ver_tail->world_version,
+	       "enter stamps world_version");
 	log_n = 0;
 	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_HARVEST, 0, (uint16_t)PROTO_RESULT_NOT_AFFORDED,
 	     0);
@@ -3615,7 +3623,10 @@ static void check_log(const struct sim_ruleset *rs)
 	expect(step != 0, "a step is listed");
 	if (step != 0) {
 		log_n = 0;
+		ver_tail = tail_of(chunk);
+		world_before = ver_tail->world_version;
 		play(rs, image, ACCOUNT, step, 0, (uint16_t)PROTO_RESULT_OK, 0);
+		ver_tail = tail_of(chunk);
 		expect(log_n == 3 && row_is(0, (uint16_t)SIM_EVENT_POSITION_SETTLED) &&
 			       log_rows[0].have_old && log_rows[0].have_new &&
 			       row_is(1, (uint16_t)SIM_EVENT_COMMAND_ACCEPTED) &&
@@ -3623,6 +3634,10 @@ static void check_log(const struct sim_ruleset *rs)
 			       row_is(2, (uint16_t)SIM_EVENT_AFFORDANCE_REBUILT) &&
 			       at_close(&log_rows[2]),
 		       "step settles then accepts");
+		expect(log_rows[0].world_version == world_before &&
+			       log_rows[2].world_version == world_before &&
+			       log_rows[0].world_version == ver_tail->world_version,
+		       "step leaves world_version");
 	}
 
 	self = pub_account(chunk, ACCOUNT);
@@ -3633,8 +3648,11 @@ static void check_log(const struct sim_ruleset *rs)
 		log_n = 0;
 		expect(legal_has(rs, chunk, ACCOUNT, (uint16_t)PROTO_ACTION_HARVEST),
 		       "harvest offered");
+		ver_tail = tail_of(chunk);
+		world_before = ver_tail->world_version;
 		play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_HARVEST, deer_id,
 		     (uint16_t)PROTO_RESULT_OK, 0);
+		ver_tail = tail_of(chunk);
 		expect(log_n == 4 && row_is(0, (uint16_t)SIM_EVENT_ENTITY_CREATED) &&
 			       log_rows[0].have_detail && strcmp(log_rows[0].detail, "harvest") == 0 &&
 			       log_rows[0].have_target_kind && log_rows[0].target_kind == 11u &&
@@ -3647,6 +3665,13 @@ static void check_log(const struct sim_ruleset *rs)
 			       row_is(2, (uint16_t)SIM_EVENT_COMMAND_ACCEPTED) &&
 			       row_is(3, (uint16_t)SIM_EVENT_AFFORDANCE_REBUILT),
 		       "harvest rows");
+		/* Meat create bumps once. Deer stock bumps again, so the
+		 * inventory row is the counter the tail publishes. */
+		expect(log_rows[0].world_version > world_before &&
+			       log_rows[1].world_version > log_rows[0].world_version &&
+			       log_rows[1].world_version == ver_tail->world_version &&
+			       log_rows[3].world_version == ver_tail->world_version,
+		       "harvest stamps world_version");
 	}
 
 	rs->set_persist(2);

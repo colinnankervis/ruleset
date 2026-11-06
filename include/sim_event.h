@@ -71,7 +71,8 @@ typedef void (*ruleset5_log_fn)(const struct sim_event *ev);
 
 void ruleset5_set_log(ruleset5_log_fn fn);
 void ruleset5_set_trace(int on);
-void ruleset5_clock(uint64_t *tick, uint64_t *gen);
+/* world may be NULL. Tick and generation keep their own meaning. */
+void ruleset5_clock(uint64_t *tick, uint64_t *gen, uint64_t *world);
 
 static inline int sim_event_rank(uint16_t kind)
 {
