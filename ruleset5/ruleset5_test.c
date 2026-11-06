@@ -3622,11 +3622,18 @@ static void check_log(const struct sim_ruleset *rs)
 	step = listed_step(rs, chunk);
 	expect(step != 0, "a step is listed");
 	if (step != 0) {
+		uint64_t clock_tick = 0;
+		uint64_t clock_gen = 0;
+		uint64_t tick_after = 0;
+		uint64_t gen_after = 0;
+
 		log_n = 0;
 		ver_tail = tail_of(chunk);
 		world_before = ver_tail->world_version;
+		ruleset5_clock(&clock_tick, &clock_gen, NULL);
 		play(rs, image, ACCOUNT, step, 0, (uint16_t)PROTO_RESULT_OK, 0);
 		ver_tail = tail_of(chunk);
+		ruleset5_clock(&tick_after, &gen_after, NULL);
 		expect(log_n == 3 && row_is(0, (uint16_t)SIM_EVENT_POSITION_SETTLED) &&
 			       log_rows[0].have_old && log_rows[0].have_new &&
 			       row_is(1, (uint16_t)SIM_EVENT_COMMAND_ACCEPTED) &&
@@ -3638,6 +3645,16 @@ static void check_log(const struct sim_ruleset *rs)
 			       log_rows[2].world_version == world_before &&
 			       log_rows[0].world_version == ver_tail->world_version,
 		       "step leaves world_version");
+		/* The row keeps the counters from the flush. Tick close
+		 * has already published the next generation. */
+		expect(log_rows[0].sim_tick == clock_tick &&
+			       log_rows[0].generation == clock_gen &&
+			       log_rows[1].generation == clock_gen &&
+			       log_rows[2].generation == clock_gen &&
+			       log_rows[2].sim_tick == clock_tick &&
+			       tick_after == clock_tick + 1u &&
+			       gen_after == clock_gen + 1u,
+		       "step stamps generation from before the close");
 	}
 
 	self = pub_account(chunk, ACCOUNT);
@@ -4422,6 +4439,150 @@ static void check_versions(const struct sim_ruleset *rs)
 	free(image);
 }
 
+static const struct proto_map5_publish *publish_of(const struct proto_map_chunk *image)
+{
+	return (const struct proto_map5_publish *)(cargos_of(image) + 1);
+}
+
+/* 1 when an object op names object_id. A short op fails the walk. */
+static int ops_have(const struct proto_map5_publish *block, uint16_t code, uint64_t object_id)
+{
+	uint32_t off = 0;
+	uint32_t i;
+	int found = 0;
+
+	if (block->op_bytes > PROTO_DELTA_MAX)
+		return 0;
+	for (i = 0; i < block->op_count; i++) {
+		struct proto_delta_op op;
+
+		if (off > block->op_bytes || sizeof op > block->op_bytes - off)
+			return 0;
+		memcpy(&op, block->ops + off, sizeof op);
+		off += (uint32_t)sizeof op;
+		if (op.reserved != 0 || op.nbytes > block->op_bytes - off)
+			return 0;
+		if (op.code == code && code == (uint16_t)PROTO_DELTA_OBJECT_REMOVE && op.nbytes >= 8u) {
+			uint64_t id;
+
+			memcpy(&id, block->ops + off, sizeof id);
+			if (id == object_id)
+				found = 1;
+		}
+		if (op.code == code && code == (uint16_t)PROTO_DELTA_OBJECT_REPLACE &&
+		    op.nbytes >= sizeof(struct proto_map_object)) {
+			struct proto_map_object obj;
+
+			memcpy(&obj, block->ops + off, sizeof obj);
+			if (obj.object_id == object_id)
+				found = 1;
+		}
+		off += op.nbytes;
+	}
+	if (off != block->op_bytes)
+		return 0;
+	return found;
+}
+
+static uint16_t cardinal_step(const struct proto_map_chunk *image, uint64_t account)
+{
+	const struct proto_map5_afford_actor *who = afford_actor(image, account);
+	uint32_t i;
+
+	if (who == NULL)
+		return 0;
+	for (i = 0; i < who->action_count && i < PROTO_MAP5_AFFORD_ACTIONS; i++) {
+		uint16_t id = who->actions[i].action_id;
+
+		if (id == (uint16_t)PROTO_ACTION_W || id == (uint16_t)PROTO_ACTION_A ||
+		    id == (uint16_t)PROTO_ACTION_S || id == (uint16_t)PROTO_ACTION_D)
+			return id;
+	}
+	return 0;
+}
+
+/* Load is a full snapshot. A move and a deer destroy are deltas.
+ * An explicit full request makes the next publish full.
+ */
+static void check_delta(const struct sim_ruleset *rs)
+{
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	const struct proto_map_chunk *chunk;
+	const struct proto_map5_publish *block;
+	const struct proto_map5_pub *self;
+	const struct proto_map5_pub *deer;
+	uint64_t world;
+	uint64_t body;
+	uint64_t deer_id;
+	uint16_t step;
+
+	if (rs->load(STORE_PATH, &image, &nbytes) != 0) {
+		expect(0, "delta load");
+		return;
+	}
+	chunk = image;
+	ticks = 0;
+	base_gen = chunk->generation;
+	block = publish_of(chunk);
+	expect(block->kind == (uint32_t)PROTO_PUBLISH_FULL, "load publish is full");
+	expect(block->op_count == 0 && block->op_bytes == 0, "load publish has no ops");
+
+	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	self = pub_account(chunk, ACCOUNT);
+	expect(self != NULL, "delta body");
+	if (self == NULL) {
+		free(image);
+		return;
+	}
+	step = cardinal_step(chunk, ACCOUNT);
+	expect(step != 0, "delta step");
+	if (step == 0) {
+		free(image);
+		return;
+	}
+	world = tail_of(chunk)->world_version;
+	body = self->object_id;
+	play(rs, image, ACCOUNT, step, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	block = publish_of(chunk);
+	expect(block->kind == (uint32_t)PROTO_PUBLISH_DELTA, "move publishes a delta");
+	expect(block->base_world_version == world, "move delta names the base world");
+	expect(block->world_version == tail_of(chunk)->world_version, "move delta world");
+	expect(block->reserved == 0, "move delta reserved");
+	expect(ops_have(block, (uint16_t)PROTO_DELTA_OBJECT_REPLACE, body), "move replaces the body");
+
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_GAME_MASTER, (uint16_t)PROTO_RESULT_OK, 0, "delta master");
+	deer = pub_named(chunk, "deer");
+	expect(deer != NULL, "delta deer");
+	if (deer == NULL) {
+		free(image);
+		return;
+	}
+	world = tail_of(chunk)->world_version;
+	deer_id = deer->object_id;
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_DESTROY, deer->x, deer->y, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "delta destroy deer");
+	block = publish_of(chunk);
+	expect(block->kind == (uint32_t)PROTO_PUBLISH_DELTA, "destroy publishes a delta");
+	expect(block->base_world_version == world, "destroy delta names the base world");
+	expect(tail_of(chunk)->world_version > world, "destroy advances world_version");
+	expect(ops_have(block, (uint16_t)PROTO_DELTA_OBJECT_REMOVE, deer_id), "destroy removes the deer");
+
+	step = cardinal_step(chunk, ACCOUNT);
+	expect(step != 0, "delta step after destroy");
+	if (step == 0) {
+		free(image);
+		return;
+	}
+	ruleset5_request_full();
+	play(rs, image, ACCOUNT, step, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	block = publish_of(chunk);
+	expect(block->kind == (uint32_t)PROTO_PUBLISH_FULL, "request full publishes a snapshot");
+	expect(block->op_count == 0 && block->op_bytes == 0, "full publish has no ops");
+	free(image);
+}
+
 int main(void)
 {
 	const struct sim_ruleset *rs = sim_ruleset5_export();
@@ -4449,6 +4610,7 @@ int main(void)
 	check_log(rs);
 	check_token(rs);
 	check_versions(rs);
+	check_delta(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d checks failed\n", fails);
 		return 1;

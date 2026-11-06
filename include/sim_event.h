@@ -64,6 +64,7 @@ struct sim_event {
 	uint8_t have_new;
 	uint8_t have_detail;
 	uint64_t sim_tick;
+	uint64_t generation;
 	uint64_t world_version;
 };
 
@@ -73,6 +74,8 @@ void ruleset5_set_log(ruleset5_log_fn fn);
 void ruleset5_set_trace(int on);
 /* world may be NULL. Tick and generation keep their own meaning. */
 void ruleset5_clock(uint64_t *tick, uint64_t *gen, uint64_t *world);
+/* The next project() writes a full snapshot. */
+void ruleset5_request_full(void);
 
 static inline int sim_event_rank(uint16_t kind)
 {
