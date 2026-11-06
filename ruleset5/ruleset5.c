@@ -34,7 +34,7 @@
  * carried item. The hall is the single hall in that range.
  * Quantity 0 destroys the deer. Pickup and drop move a
  * ground item across that same range. Drop requires an empty
- * cell. A game master's ENTER reserved0 is
+ * cell. A game master's ENTER annex reserved0 is
  * PROTO_ACCOUNT_GAME_MASTER. That bit is memory on the player
  * slot. Save does not write it, and LEAVE clears it. Kick,
  * destroy, create, and modify-terrain are listed only while it
@@ -1530,6 +1530,9 @@ static void push_result(struct ecs_world *w, const struct proto_action *slot,
 	row->action_id = slot->action_id;
 	row->result_code = code;
 	row->detail = detail;
+	row->token_len = slot->token_len;
+	if (slot->token_len > 0 && slot->token_len <= PROTO_RESUME_TOKEN_MAX)
+		memcpy(row->resume_token, slot->resume_token, slot->token_len);
 }
 
 static void finish_action(struct ecs_world *w, struct proto_map_chunk *chunk,
@@ -1889,7 +1892,8 @@ static void enter_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 	if (player_slot(w, slot->actor_id) != ECS_NONE) {
 		uint32_t who = player_slot(w, slot->actor_id);
 
-		w->gm[who] = slot->reserved0 == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+		w->gm[who] = entered_set &&
+			entered.reserved0 == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 		return;
 	}
@@ -1913,7 +1917,8 @@ static void enter_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 				w->mask[who] |= ECS_INV;
 				w->inv_n[who] = 0;
 			}
-			w->gm[who] = slot->reserved0 == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+			w->gm[who] = entered_set &&
+				entered.reserved0 == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
 			store_touch();
 			finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 			return;
@@ -1942,7 +1947,8 @@ static void enter_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 	plant_agent(w, slot_i, slot->actor_id, &entered, entered_set);
 	w->mask[slot_i] |= ECS_INV;
 	w->inv_n[slot_i] = 0;
-	w->gm[slot_i] = slot->reserved0 == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+	w->gm[slot_i] = entered_set &&
+		entered.reserved0 == (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
 	store_touch();
 	note_created(w, slot->actor_id, id, "enter");
 	note_position(w, slot->actor_id, id, 0, 0, 0, x, y);
