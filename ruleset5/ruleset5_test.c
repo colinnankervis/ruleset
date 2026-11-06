@@ -754,8 +754,10 @@ static void expect_snapshot_tick(const struct proto_map_chunk *image, uint64_t t
 	snap.object_count = image->object_count;
 	snap.ruleset_id = 5;
 	snap.sim_tick = tail->sim_tick;
-	expect(sizeof snap == 40u, "snapshot size");
+	snap.world_version = tail->world_version;
+	expect(sizeof snap == 56u, "snapshot size");
 	expect(snap.sim_tick == tick, "snapshot sim_tick");
+	expect(snap.world_version == tail->world_version, "snapshot world_version");
 	expect(snap.ruleset_id == 5u, "snapshot ruleset");
 }
 
@@ -4226,6 +4228,175 @@ static void check_token(const struct sim_ruleset *rs)
 	free(image);
 }
 
+/* Counters are not generation and not sim_tick. */
+static void check_versions(const struct sim_ruleset *rs)
+{
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	const struct proto_map_chunk *chunk;
+	const struct proto_map5_tail *tail;
+	const struct proto_map5_pub *self;
+	const struct proto_map5_pub *deer;
+	const struct proto_map5_pub *made;
+	const struct proto_map5_result *row;
+	const struct proto_map5_afford_actor *who;
+	uint64_t world;
+	uint64_t agent;
+	uint64_t gen;
+	uint64_t tick;
+	uint16_t step = 0;
+	int32_t cx = 0;
+	int32_t cy = 0;
+	int32_t hx = 0;
+	int32_t hy = 0;
+	int found;
+	int y;
+	int x;
+	uint32_t i;
+
+	if (rs->load(STORE_PATH, &image, &nbytes) != 0) {
+		expect(0, "version load");
+		return;
+	}
+	chunk = image;
+	ticks = 0;
+	base_gen = chunk->generation;
+	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	self = pub_account(chunk, ACCOUNT);
+	tail = tail_of(chunk);
+	expect(self != NULL, "version body");
+	if (self == NULL) {
+		free(image);
+		return;
+	}
+	world = tail->world_version;
+	agent = self->agent_version;
+	gen = chunk->generation;
+	tick = tail->sim_tick;
+	who = afford_actor(chunk, ACCOUNT);
+	expect(who != NULL, "version afford");
+	if (who != NULL) {
+		for (i = 0; i < who->action_count && i < PROTO_MAP5_AFFORD_ACTIONS; i++) {
+			uint16_t id = who->actions[i].action_id;
+
+			if (id == (uint16_t)PROTO_ACTION_W || id == (uint16_t)PROTO_ACTION_A ||
+			    id == (uint16_t)PROTO_ACTION_S || id == (uint16_t)PROTO_ACTION_D) {
+				step = id;
+				break;
+			}
+		}
+	}
+	expect(step != 0, "version step");
+	if (step == 0) {
+		free(image);
+		return;
+	}
+	play(rs, image, ACCOUNT, step, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	self = pub_account(chunk, ACCOUNT);
+	tail = tail_of(chunk);
+	row = &results_of(chunk)[tail->result_count - 1u];
+	expect(self != NULL && tail->world_version == world, "move leaves world_version");
+	expect(self != NULL && self->agent_version > agent, "move bumps agent_version");
+	expect(row->world_version == tail->world_version, "move result world");
+	expect(self != NULL && row->agent_version == self->agent_version, "move result agent");
+	expect(chunk->generation > gen && tail->sim_tick > tick, "clocks still advance");
+
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_GAME_MASTER, (uint16_t)PROTO_RESULT_OK, 0,
+		"version master");
+	tail = tail_of(chunk);
+	world = tail->world_version;
+	found = 0;
+	for (y = 0; y < SIDE && !found; y++) {
+		for (x = 0; x < SIDE; x++) {
+			uint32_t terrain = image_terrain(image, x, y);
+
+			if (terrain < PROTO_TERRAIN_COAST || terrain > PROTO_TERRAIN_FOREST)
+				continue;
+			if (cell_taken(chunk, x, y))
+				continue;
+			cx = x;
+			cy = y;
+			found = 1;
+			break;
+		}
+	}
+	expect(found, "version hall cell");
+	if (!found) {
+		free(image);
+		return;
+	}
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_CREATE, cx, cy, 20u, 0,
+		(uint16_t)PROTO_RESULT_OK, 20u, "version hall");
+	tail = tail_of(chunk);
+	row = &results_of(chunk)[tail->result_count - 1u];
+	expect(tail->world_version > world, "hall create bumps world_version");
+	expect(row->world_version == tail->world_version, "hall result world");
+
+	deer = pub_named(chunk, "deer");
+	expect(deer != NULL, "version deer");
+	if (deer == NULL) {
+		free(image);
+		return;
+	}
+	world = tail->world_version;
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_DESTROY, deer->x, deer->y, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "version destroy deer");
+	tail = tail_of(chunk);
+	row = &results_of(chunk)[tail->result_count - 1u];
+	expect(tail->world_version > world, "deer destroy bumps world_version");
+	expect(row->world_version == tail->world_version, "deer result world");
+
+	self = pub_account(chunk, ACCOUNT);
+	expect(self != NULL, "version harvester");
+	if (self == NULL) {
+		free(image);
+		return;
+	}
+	agent = self->agent_version;
+	found = 0;
+	for (y = self->y - 1; y <= self->y + 1 && !found; y++) {
+		for (x = self->x - 1; x <= self->x + 1; x++) {
+			uint32_t terrain;
+
+			if (x == self->x && y == self->y)
+				continue;
+			if (x < 0 || y < 0 || x >= SIDE || y >= SIDE)
+				continue;
+			terrain = image_terrain(image, x, y);
+			if (terrain < PROTO_TERRAIN_COAST || terrain > PROTO_TERRAIN_FOREST)
+				continue;
+			if (cell_taken(chunk, x, y))
+				continue;
+			hx = x;
+			hy = y;
+			found = 1;
+			break;
+		}
+	}
+	expect(found, "version deer cell");
+	if (!found) {
+		free(image);
+		return;
+	}
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_CREATE, hx, hy, 10u, 0,
+		(uint16_t)PROTO_RESULT_OK, 10u, "version deer");
+	made = pub_cell(chunk, hx, hy);
+	expect(made != NULL, "version new deer");
+	if (made == NULL) {
+		free(image);
+		return;
+	}
+	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_HARVEST, made->object_id,
+	     (uint16_t)PROTO_RESULT_OK, 0);
+	self = pub_account(chunk, ACCOUNT);
+	tail = tail_of(chunk);
+	row = &results_of(chunk)[tail->result_count - 1u];
+	expect(self != NULL && self->agent_version > agent, "harvest bumps agent_version");
+	expect(self != NULL && row->agent_version == self->agent_version, "harvest result agent");
+	free(image);
+}
+
 int main(void)
 {
 	const struct sim_ruleset *rs = sim_ruleset5_export();
@@ -4252,6 +4423,7 @@ int main(void)
 	check_map_creator(rs);
 	check_log(rs);
 	check_token(rs);
+	check_versions(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d checks failed\n", fails);
 		return 1;

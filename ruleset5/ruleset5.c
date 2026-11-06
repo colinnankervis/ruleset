@@ -70,6 +70,7 @@ static int trace_config;
 static ruleset5_log_fn log_fn;
 
 static void note_destroyed(struct ecs_world *w, uint64_t actor, uint64_t entity, const char *why);
+static uint32_t player_slot(const struct ecs_world *w, uint64_t actor);
 static int paused;
 static int tick_blocked;
 static int tick_latched;
@@ -109,6 +110,22 @@ static void place(struct ecs_world *w, uint32_t slot, int32_t x, int32_t y)
 {
 	ecs_set_pos(w, slot, x, y);
 	afford_touch();
+}
+
+/* World changes other observers can see. Not generation, not sim_tick. */
+static void bump_world(struct ecs_world *w)
+{
+	w->world_version++;
+}
+
+/* That agent's position, pack, or vitals. A non-player slot is ignored. */
+static void bump_agent(struct ecs_world *w, uint32_t slot)
+{
+	if (slot >= ECS_MAX || w->sparse[slot] == ECS_NONE)
+		return;
+	if ((w->mask[slot] & ECS_PLAYER) == 0)
+		return;
+	w->agent_version[slot]++;
 }
 
 static void destroy_slot(struct ecs_world *w, uint32_t slot)
@@ -1154,6 +1171,8 @@ static void project(struct ecs_world *w, struct proto_map_chunk *chunk)
 		pub->inventory_count = (w->mask[slot] & ECS_INV) ? w->inv_n[slot] : 0;
 		pub->inventory_cap = (w->mask[slot] & ECS_INV) ? ECS_INV_CAP : 0;
 		pub->account_id = (w->mask[slot] & ECS_PLAYER) ? w->account[slot] : 0;
+		if ((w->mask[slot] & ECS_PLAYER) != 0)
+			pub->agent_version = w->agent_version[slot];
 		if ((w->mask[slot] & (ECS_VITALS | ECS_IDENTITY)) == (ECS_VITALS | ECS_IDENTITY)) {
 			obj->agent_mark = 1;
 			obj->health = w->health[slot];
@@ -1175,6 +1194,7 @@ static void project(struct ecs_world *w, struct proto_map_chunk *chunk)
 	}
 	chunk->object_count = nobj;
 	tail->sim_tick = w->sim_tick;
+	tail->world_version = w->world_version;
 	tail->pub_count = nobj;
 	nres = w->result_n;
 	if (nres > PROTO_MAP5_RESULT_CAP)
@@ -1291,6 +1311,7 @@ static void note_created(struct ecs_world *w, uint64_t actor, uint64_t entity, c
 {
 	struct sim_event ev;
 
+	bump_world(w);
 	memset(&ev, 0, sizeof ev);
 	ev.kind = (uint16_t)SIM_EVENT_ENTITY_CREATED;
 	if (actor != 0) {
@@ -1311,6 +1332,7 @@ static void note_destroyed(struct ecs_world *w, uint64_t actor, uint64_t entity,
 {
 	struct sim_event ev;
 
+	bump_world(w);
 	memset(&ev, 0, sizeof ev);
 	ev.kind = (uint16_t)SIM_EVENT_ENTITY_DESTROYED;
 	if (actor != 0) {
@@ -1380,6 +1402,10 @@ static void note_inventory(struct ecs_world *w, uint64_t actor, uint64_t entity,
 	struct sim_event ev;
 	int n;
 
+	/* Deer stock, hall stock, and an item leaving or entering the
+	 * shared object list. The agent's private pack is not this bump.
+	 */
+	bump_world(w);
 	memset(&ev, 0, sizeof ev);
 	ev.kind = (uint16_t)SIM_EVENT_INVENTORY_CHANGE;
 	if (actor != 0) {
@@ -1409,6 +1435,7 @@ static void note_vitals(struct ecs_world *w, uint64_t actor, uint32_t slot)
 	struct sim_event ev;
 	int n;
 
+	bump_agent(w, slot);
 	memset(&ev, 0, sizeof ev);
 	ev.kind = (uint16_t)SIM_EVENT_VITALS_CHANGE;
 	if (actor != 0) {
@@ -1533,6 +1560,13 @@ static void push_result(struct ecs_world *w, const struct proto_action *slot,
 	row->token_len = slot->token_len;
 	if (slot->token_len > 0 && slot->token_len <= PROTO_RESUME_TOKEN_MAX)
 		memcpy(row->resume_token, slot->resume_token, slot->token_len);
+	row->world_version = w->world_version;
+	{
+		uint32_t who = player_slot(w, slot->actor_id);
+
+		if (who != ECS_NONE)
+			row->agent_version = w->agent_version[who];
+	}
 }
 
 static void finish_action(struct ecs_world *w, struct proto_map_chunk *chunk,
@@ -1617,6 +1651,7 @@ static void move_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 	}
 	place(w, slot_i, nx, ny);
 	store_touch();
+	bump_agent(w, slot_i);
 	note_position(w, slot->actor_id, w->id[slot_i], 1, ox, oy, nx, ny);
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
@@ -1666,6 +1701,7 @@ static void harvest_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 	}
 	store_touch();
 	afford_touch();
+	bump_agent(w, who);
 	note_created(w, slot->actor_id, item_id, "harvest");
 	note_inventory(w, slot->actor_id, item_id, w->id[deer], old_qty, w->qty[deer], "harvest");
 	if (w->qty[deer] == 0)
@@ -1724,6 +1760,7 @@ static void deposit_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 		ecs_set_qty(w, hall, add);
 	store_touch();
 	afford_touch();
+	bump_agent(w, who);
 	note_inventory(w, slot->actor_id, item_id, w->id[hall], old_qty, w->qty[hall], "deposit");
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
@@ -1942,6 +1979,7 @@ static void enter_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 		return;
 	}
 	place(w, slot_i, x, y);
+	bump_agent(w, slot_i);
 	ecs_set_kind(w, slot_i, RULESET5_KIND_PLAYER);
 	ecs_set_name(w, slot_i, "player", 6);
 	plant_agent(w, slot_i, slot->actor_id, &entered, entered_set);
@@ -2161,6 +2199,7 @@ static void terrain_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 			continue;
 		if (w->cells[i].terrain_id != terrain) {
 			w->cells[i].terrain_id = terrain;
+			bump_world(w);
 			store_touch();
 			afford_touch();
 		}
@@ -2207,6 +2246,7 @@ static void pickup_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 	}
 	store_touch();
 	afford_touch();
+	bump_agent(w, who);
 	note_inventory(w, slot->actor_id, slot->target_id, 0, item_add(w, item), item_add(w, item),
 		      "pickup");
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
@@ -2252,6 +2292,7 @@ static void drop_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 	}
 	place(w, item, slot->x, slot->y);
 	store_touch();
+	bump_agent(w, who);
 	note_position(w, slot->actor_id, slot->target_id, 0, 0, 0, slot->x, slot->y);
 	note_inventory(w, slot->actor_id, slot->target_id, 0, item_add(w, item), item_add(w, item),
 		      "drop");

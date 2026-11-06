@@ -68,6 +68,8 @@ struct ecs_world {
 	uint64_t next_id;
 	uint64_t sim_tick;
 	uint64_t generation;
+	uint64_t world_version; /* not generation, not sim_tick */
+	uint64_t agent_version[ECS_MAX]; /* per slot, 0 until that agent changes */
 	uint32_t cell_count;
 	struct proto_map5_cell cells[PROTO_VIEW_MAX_CELLS];
 	struct proto_map5_result results[PROTO_MAP5_RESULT_CAP];
