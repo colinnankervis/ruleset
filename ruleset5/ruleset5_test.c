@@ -2745,7 +2745,13 @@ static void play_at(const struct sim_ruleset *rs, void *image, uint64_t actor, u
 	slot.x = x;
 	slot.y = y;
 	slot.target_id = target;
-	slot.reserved0 = reserved0;
+	if (id == (uint16_t)PROTO_ACTION_ENTER) {
+		struct proto_enter entered;
+
+		memset(&entered, 0, sizeof entered);
+		entered.reserved0 = reserved0;
+		ruleset5_note_enter(&entered);
+	}
 	rs->apply(image, &slot);
 	close_tick(rs, image);
 	tail = tail_of(chunk);
@@ -4181,6 +4187,45 @@ done:
 	}
 }
 
+static void check_token(const struct sim_ruleset *rs)
+{
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	struct proto_action slot;
+	const struct proto_map_chunk *chunk;
+	const struct proto_map5_result *row;
+	const char token[] = "player:9";
+	uint16_t n;
+
+	if (rs->load(STORE_PATH, &image, &nbytes) != 0) {
+		expect(0, "token load");
+		return;
+	}
+	chunk = image;
+	ticks = 0;
+	base_gen = chunk->generation;
+	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	memset(&slot, 0, sizeof slot);
+	slot.seq = seq_next++;
+	slot.actor_id = ACCOUNT;
+	slot.action_id = (uint16_t)PROTO_ACTION_W;
+	n = (uint16_t)(sizeof token - 1u);
+	slot.token_len = n;
+	memcpy(slot.resume_token, token, n);
+	rs->apply(image, &slot);
+	close_tick(rs, image);
+	if (tail_of(chunk)->result_count < 1) {
+		expect(0, "token result");
+		free(image);
+		return;
+	}
+	row = &results_of(chunk)[tail_of(chunk)->result_count - 1u];
+	expect(row->token_len == n, "token len");
+	expect(memcmp(row->resume_token, token, n) == 0, "token bytes");
+	expect(row->resume_token[n] == 0, "token tail");
+	free(image);
+}
+
 int main(void)
 {
 	const struct sim_ruleset *rs = sim_ruleset5_export();
@@ -4206,6 +4251,7 @@ int main(void)
 	check_agent(rs);
 	check_map_creator(rs);
 	check_log(rs);
+	check_token(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d checks failed\n", fails);
 		return 1;
