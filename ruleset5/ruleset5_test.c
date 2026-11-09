@@ -4754,6 +4754,227 @@ static void check_capability(const struct sim_ruleset *rs)
 	free(image);
 }
 
+/* reserved1 is the owner account. play_at leaves it 0, so spawnunit
+ * cannot use that helper.
+ */
+static void play_owner(const struct sim_ruleset *rs, void *image, uint64_t actor, uint16_t id,
+		       int32_t x, int32_t y, uint64_t target, uint32_t reserved1, uint16_t code,
+		       uint64_t result_target, const char *what)
+{
+	struct proto_action slot;
+	const struct proto_map_chunk *chunk = image;
+	const struct proto_map5_tail *tail;
+	const struct proto_map5_result *row;
+	char msg[80];
+
+	memset(&slot, 0, sizeof slot);
+	slot.seq = seq_next++;
+	slot.actor_id = actor;
+	slot.action_id = id;
+	slot.x = x;
+	slot.y = y;
+	slot.target_id = target;
+	slot.reserved1 = reserved1;
+	rs->apply(image, &slot);
+	close_tick(rs, image);
+	tail = tail_of(chunk);
+	snprintf(msg, sizeof msg, "%s code", what);
+	if (tail->result_count < 1) {
+		expect(0, msg);
+		return;
+	}
+	row = &results_of(chunk)[tail->result_count - 1u];
+	expect(row->result_code == code, msg);
+	snprintf(msg, sizeof msg, "%s target", what);
+	expect(row->target_id == result_target, msg);
+}
+
+static int open_cell(const struct proto_map_chunk *image, int x, int y)
+{
+	uint32_t terrain;
+
+	if (x < 0 || y < 0 || x >= SIDE || y >= SIDE)
+		return 0;
+	terrain = image_terrain(image, x, y);
+	if (terrain < PROTO_TERRAIN_COAST || terrain > PROTO_TERRAIN_FOREST)
+		return 0;
+	return !cell_taken(image, x, y);
+}
+
+/* A unit is not a login. DESTROY of that body does not name an account. */
+static void check_spawnunit(const struct sim_ruleset *rs)
+{
+	char dir[] = "/tmp/ruleset5-unit-XXXXXX";
+	char store_path[256];
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	const struct proto_map5_pub *pub;
+	const struct proto_map_object *body;
+	uint32_t owner = (uint32_t)(PROTO_AGENT_ACTOR_BASE + 1ull);
+	uint64_t actor;
+	int32_t ux = 0;
+	int32_t uy = 0;
+	int32_t nx;
+	int32_t ny;
+	int found;
+	int y;
+	int x;
+
+	expect(mkdtemp(dir) != NULL, "unit dir");
+	if (dir[0] == '\0')
+		return;
+	snprintf(store_path, sizeof store_path, "%s/grid.str", dir);
+	if (copy_store(store_path) != 0) {
+		expect(0, "unit copy");
+		goto done;
+	}
+	rs->set_persist(0);
+	if (rs->load(store_path, &image, &nbytes) != 0) {
+		expect(0, "unit load");
+		goto done;
+	}
+	ticks = 0;
+	base_gen = ((struct proto_map_chunk *)image)->generation;
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_PLAYER, (uint16_t)PROTO_RESULT_OK, 0, "unit member enter");
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, 0, 0, 7, owner,
+		   (uint16_t)PROTO_RESULT_NOT_AFFORDED, 7, "member spawn");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_GAME_MASTER, (uint16_t)PROTO_RESULT_OK, 0, "unit master enter");
+	found = 0;
+	for (y = 1; y < SIDE - 1 && !found; y++) {
+		for (x = 1; x < SIDE - 1; x++) {
+			if (!open_cell(image, x, y))
+				continue;
+			if (!open_cell(image, x, y + 1) || !open_cell(image, x - 1, y) ||
+			    !open_cell(image, x, y - 1) || !open_cell(image, x + 1, y))
+				continue;
+			ux = x;
+			uy = y;
+			found = 1;
+			break;
+		}
+	}
+	expect(found, "unit cell");
+	if (!found)
+		goto done;
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, ux, uy, 7, 7u,
+		   (uint16_t)PROTO_RESULT_NOT_AFFORDED, 7, "spawn bad owner");
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, ux, uy, 0, owner,
+		   (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, "spawn caste 0");
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, ux, uy, 7, owner,
+		   (uint16_t)PROTO_RESULT_OK, 7, "spawn unit");
+	pub = pub_cell(image, ux, uy);
+	expect(pub != NULL && pub->account_id == 0 && pub->designation_id == RULESET5_KIND_UNIT,
+	       "unit pub");
+	if (pub == NULL)
+		goto done;
+	{
+		uint64_t object_id = pub->object_id;
+
+		body = wire_object(image, object_id);
+		actor = PROTO_UNIT_ACTOR_BASE + object_id;
+		expect(body != NULL && body->designation_id == RULESET5_KIND_UNIT &&
+			       body->caste_id == 7 && body->actor_id == actor && body->health == 100 &&
+			       body->agent_mark == 1,
+		       "unit body");
+		expect(pub_account(image, actor) == NULL, "unit is not a login");
+		expect(legal_has(rs, image, actor, (uint16_t)PROTO_ACTION_W), "unit W");
+		expect(legal_has(rs, image, actor, (uint16_t)PROTO_ACTION_A), "unit A");
+		expect(legal_has(rs, image, actor, (uint16_t)PROTO_ACTION_S), "unit S");
+		expect(legal_has(rs, image, actor, (uint16_t)PROTO_ACTION_D), "unit D");
+		{
+			const struct proto_map_chunk *chunk = image;
+			const struct proto_map5_tail *tail = tail_of(chunk);
+			const struct proto_map5_result *row;
+			struct proto_action slot;
+			char text[512];
+			int cn;
+
+			cn = cap_text(text, sizeof text, 1, tail->sim_tick, tail->world_version, 0,
+				      tail->sim_tick + 8ull, "move-to", 1, "acct-token");
+			expect(cn > 0, "account packet");
+			memset(&slot, 0, sizeof slot);
+			slot.seq = seq_next++;
+			slot.actor_id = PROTO_AGENT_ACTOR_BASE + 1ull;
+			slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+			ruleset5_apply_capability(image, &slot, (const uint8_t *)text,
+						  (uint32_t)cn);
+			close_tick(rs, image);
+			body = wire_object(image, object_id);
+			tail = tail_of(chunk);
+			expect(body != NULL && body->x == ux && body->y == uy, "account stays");
+			expect(tail->result_count >= 1, "account result");
+			if (body == NULL || tail->result_count < 1)
+				goto done;
+			row = &results_of(chunk)[tail->result_count - 1u];
+			expect(row->result_code == (uint16_t)PROTO_RESULT_NO_ACTOR, "account no_actor");
+		}
+		play_at(rs, image, actor, (uint16_t)PROTO_ACTION_W, 0, 0, 0, 0,
+			(uint16_t)PROTO_RESULT_OK, 0, "unit step");
+		body = wire_object(image, object_id);
+		nx = ux;
+		ny = uy + 1;
+		expect(body != NULL && body->x == nx && body->y == ny, "unit stepped");
+		if (body == NULL)
+			goto done;
+		{
+			const struct proto_map_chunk *chunk = image;
+			const struct proto_map_object *deer = wire_object(image, 1);
+			const struct proto_map5_tail *tail;
+			const struct proto_map5_result *row;
+			struct proto_action slot;
+			char text[512];
+			int cn;
+			int far;
+			int32_t dx;
+			int32_t dy;
+
+			expect(deer != NULL, "unit deer");
+			if (deer == NULL)
+				goto done;
+			dx = nx > deer->x ? nx - deer->x : deer->x - nx;
+			dy = ny > deer->y ? ny - deer->y : deer->y - ny;
+			far = dx > 1 || dy > 1;
+			tail = tail_of(chunk);
+			cn = cap_text(text, sizeof text, 1, tail->sim_tick, tail->world_version, 0,
+				      tail->sim_tick + 8ull, "move-to", 1, "unit-token");
+			expect(cn > 0, "unit move packet");
+			memset(&slot, 0, sizeof slot);
+			slot.seq = seq_next++;
+			slot.actor_id = actor;
+			slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+			ruleset5_apply_capability(image, &slot, (const uint8_t *)text,
+						  (uint32_t)cn);
+			close_tick(rs, image);
+			body = wire_object(image, object_id);
+			tail = tail_of(chunk);
+			expect(body != NULL && tail->result_count >= 1, "unit move result");
+			if (body == NULL || tail->result_count < 1)
+				goto done;
+			row = &results_of(chunk)[tail->result_count - 1u];
+			expect(row->result_code == (uint16_t)PROTO_RESULT_OK, "unit move ok");
+			if (far) {
+				expect((body->x == nx && (body->y == ny + 1 || body->y == ny - 1)) ||
+					       (body->y == ny &&
+						(body->x == nx + 1 || body->x == nx - 1)),
+				       "unit move stepped");
+			} else
+				expect(body->x == nx && body->y == ny, "unit move already there");
+		}
+		play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_DESTROY, body->x, body->y, 0, 0,
+			(uint16_t)PROTO_RESULT_OK, 0, "destroy unit");
+		expect(wire_object(image, object_id) == NULL, "unit body is gone");
+	}
+	expect(pub_cell(image, nx, ny) == NULL, "unit cell is empty");
+done:
+	if (rs->set_persist != NULL)
+		rs->set_persist(0);
+	free(image);
+	unlink(store_path);
+	rmdir(dir);
+}
+
 int main(void)
 {
 	const struct sim_ruleset *rs = sim_ruleset5_export();
@@ -4783,6 +5004,7 @@ int main(void)
 	check_versions(rs);
 	check_delta(rs);
 	check_capability(rs);
+	check_spawnunit(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d checks failed\n", fails);
 		return 1;
