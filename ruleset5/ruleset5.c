@@ -14,11 +14,14 @@
  * docs/architecture/ruleset.md in the protocol repository.
  *
  * Deer is kind 10. Hall is kind 20. A new player is kind 30.
- * Its id is PROTO_PLAYER_OBJECT_BASE plus the account, unless
- * ENTER claims a kind-30 body already in the store whose
+ * A player's object id is PROTO_PLAYER_OBJECT_BASE plus the account,
+ * unless ENTER claims a kind-30 body already in the store whose
  * identity actor is the account and no login owns it yet. That
  * claim keeps the object id and the cell. Inventory holds
  * ECS_INV_CAP entity ids. Contained items have no position.
+ * A caste unit is kind 40. Its actor id is PROTO_UNIT_ACTOR_BASE
+ * plus the object id. caste_id and owner_account sit on that body.
+ * It is not a login and it is not written into the account table.
  *
  * The affordance map is a derived cache owned by this thread.
  * It is not part of the ECS and it is not written to MAP5 or
@@ -39,7 +42,7 @@
  * slot. Save does not write it, and LEAVE clears it. Kick,
  * destroy, create, and modify-terrain are listed only while it
  * is set, including while the tick is paused. The cache image
- * ends with one cargo block of every player pack.
+ * ends with one cargo block of every player pack. A unit has no pack.
  */
 
 #include "rulesets/ruleset5.h"
@@ -413,15 +416,15 @@ static int apply_comp(struct ecs_world *w, uint32_t slot, uint16_t type,
 			return -1;
 		memcpy(&ident, payload, sizeof ident);
 		if (ident.kind != PROTO_IDENTITY_PLAYER &&
-		    ident.kind != PROTO_IDENTITY_AGENT &&
-		    ident.kind != PROTO_IDENTITY_FAMILY)
+		    ident.kind != PROTO_IDENTITY_AGENT)
 			return -1;
 		if (ident.caste_len > 32)
 			return -1;
 		w->ident_kind[slot] = ident.kind;
 		w->ident_singleton[slot] = ident.singleton;
 		w->caste_len[slot] = ident.caste_len;
-		w->family_id[slot] = ident.family_id;
+		w->family_id[slot] = 0;
+		w->caste_id[slot] = ident.caste_id;
 		w->ident_actor[slot] = ident.actor_id;
 		memset(w->caste[slot], 0, 32);
 		if (ident.caste_len != 0)
@@ -1000,6 +1003,70 @@ static const struct {
 	{ (uint16_t)PROTO_ACTION_TRACE_TARGET, collect_trace },
 };
 
+/* Movement and harvest. A unit is not a game master and has no pack,
+ * so the other collectors stay on the player walk.
+ */
+static int unit_action(uint16_t action_id)
+{
+	return action_id == (uint16_t)PROTO_ACTION_W ||
+	       action_id == (uint16_t)PROTO_ACTION_A ||
+	       action_id == (uint16_t)PROTO_ACTION_S ||
+	       action_id == (uint16_t)PROTO_ACTION_D ||
+	       action_id == (uint16_t)PROTO_ACTION_HARVEST;
+}
+
+static int unit_body(const struct ecs_world *w, uint32_t slot)
+{
+	if (slot >= ECS_MAX || w->sparse[slot] == ECS_NONE)
+		return 0;
+	if (w->caste_id[slot] < 1)
+		return 0;
+	if ((w->mask[slot] & ECS_PLAYER) != 0)
+		return 0;
+	if ((w->mask[slot] & (ECS_VITALS | ECS_IDENTITY | ECS_POS)) !=
+	    (ECS_VITALS | ECS_IDENTITY | ECS_POS))
+		return 0;
+	return w->ident_actor[slot] != 0;
+}
+
+static void afford_one(struct ecs_world *w, uint32_t slot, uint64_t actor_id, int unit)
+{
+	struct proto_map5_afford_actor *actor;
+	uint32_t r;
+
+	if (afford_map.actor_count >= afford_actor_limit)
+		return;
+	actor = &afford_map.actors[afford_map.actor_count];
+	memset(actor, 0, sizeof *actor);
+	actor->actor_id = actor_id;
+	for (r = 0; r < (uint32_t)(sizeof afford_regs / sizeof afford_regs[0]); r++) {
+		struct proto_map5_afford_action *act;
+		uint32_t n = 0;
+
+		if (unit && !unit_action(afford_regs[r].action_id))
+			continue;
+		if (actor->action_count >= PROTO_MAP5_AFFORD_ACTIONS)
+			break;
+		if (paused &&
+		    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_UNPAUSE &&
+		    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_TRACE_MODE &&
+		    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_TRACE_TARGET &&
+		    !gm_edit(afford_regs[r].action_id))
+			continue;
+		act = &actor->actions[actor->action_count];
+		afford_regs[r].collect(w, slot, act->targets, &n);
+		if (n == 0)
+			continue;
+		act->action_id = afford_regs[r].action_id;
+		act->target_count = (uint16_t)n;
+		actor->action_count++;
+	}
+	if (actor->action_count == 0)
+		memset(actor, 0, sizeof *actor);
+	else
+		afford_map.actor_count++;
+}
+
 static void afford_rebuild(struct ecs_world *w)
 {
 	uint32_t i;
@@ -1008,39 +1075,17 @@ static void afford_rebuild(struct ecs_world *w)
 	memset(&afford_map, 0, sizeof afford_map);
 	for (i = 0; i < w->n; i++) {
 		uint32_t slot = w->dense[i];
-		struct proto_map5_afford_actor *actor;
-		uint32_t r;
 
 		if ((w->mask[slot] & (ECS_PLAYER | ECS_POS)) != (ECS_PLAYER | ECS_POS))
 			continue;
-		if (afford_map.actor_count >= afford_actor_limit)
-			break;
-		actor = &afford_map.actors[afford_map.actor_count];
-		actor->actor_id = w->account[slot];
-		for (r = 0; r < (uint32_t)(sizeof afford_regs / sizeof afford_regs[0]); r++) {
-			struct proto_map5_afford_action *act;
-			uint32_t n = 0;
+		afford_one(w, slot, w->account[slot], 0);
+	}
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
 
-			if (actor->action_count >= PROTO_MAP5_AFFORD_ACTIONS)
-				break;
-			if (paused &&
-			    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_UNPAUSE &&
-			    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_TRACE_MODE &&
-			    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_TRACE_TARGET &&
-			    !gm_edit(afford_regs[r].action_id))
-				continue;
-			act = &actor->actions[actor->action_count];
-			afford_regs[r].collect(w, slot, act->targets, &n);
-			if (n == 0)
-				continue;
-			act->action_id = afford_regs[r].action_id;
-			act->target_count = (uint16_t)n;
-			actor->action_count++;
-		}
-		if (actor->action_count == 0)
-			memset(actor, 0, sizeof *actor);
-		else
-			afford_map.actor_count++;
+		if (!unit_body(w, slot))
+			continue;
+		afford_one(w, slot, w->ident_actor[slot], 1);
 	}
 	/* The tick rebuilds whether or not a mutation set the flag.
 	 * The read keeps that store live. The rebuild then clears it.
@@ -1856,6 +1901,7 @@ static void project(struct ecs_world *w, struct proto_map_chunk *chunk)
 		pub->account_id = (w->mask[slot] & ECS_PLAYER) ? w->account[slot] : 0;
 		if ((w->mask[slot] & ECS_PLAYER) != 0)
 			pub->agent_version = w->agent_version[slot];
+		obj->caste_id = w->caste_id[slot];
 		if ((w->mask[slot] & (ECS_VITALS | ECS_IDENTITY)) == (ECS_VITALS | ECS_IDENTITY)) {
 			obj->agent_mark = 1;
 			obj->health = w->health[slot];
@@ -2219,6 +2265,8 @@ release_actor(struct ecs_world *w, uint64_t actor_id)
 	w->ident_singleton[slot] = 0;
 	w->caste_len[slot] = 0;
 	w->family_id[slot] = 0;
+	w->caste_id[slot] = 0;
+	w->owner_account[slot] = 0;
 	w->ident_actor[slot] = 0;
 	memset(w->caste[slot], 0, 32);
 	memset(&note, 0, sizeof note);
@@ -2287,6 +2335,31 @@ static uint32_t player_slot(const struct ecs_world *w, uint64_t actor)
 	return slot;
 }
 
+/* A player login, or a caste unit admitted by its unit actor id.
+ * Unit ids sit at and above PROTO_UNIT_ACTOR_BASE, so player_slot
+ * has already refused them.
+ */
+static uint32_t actor_body(const struct ecs_world *w, uint64_t actor)
+{
+	uint32_t slot;
+	uint32_t i;
+
+	slot = player_slot(w, actor);
+	if (slot != ECS_NONE)
+		return slot;
+	if (actor < PROTO_UNIT_ACTOR_BASE)
+		return ECS_NONE;
+	for (i = 0; i < w->n; i++) {
+		uint32_t s = w->dense[i];
+
+		if (!unit_body(w, s))
+			continue;
+		if (w->ident_actor[s] == actor)
+			return s;
+	}
+	return ECS_NONE;
+}
+
 static int tick_close(const struct proto_action *slot)
 {
 	return slot->action_id == 0 && slot->actor_id == 0 && slot->seq == 0 &&
@@ -2316,7 +2389,7 @@ static void move_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 	uint16_t code;
 	uint32_t detail;
 
-	slot_i = player_slot(w, slot->actor_id);
+	slot_i = actor_body(w, slot->actor_id);
 	if (slot_i == ECS_NONE || (w->mask[slot_i] & ECS_POS) == 0) {
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
 		return;
@@ -2351,7 +2424,7 @@ static void harvest_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 	uint32_t item;
 	int32_t old_qty;
 
-	who = player_slot(w, slot->actor_id);
+	who = actor_body(w, slot->actor_id);
 	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
 		return;
@@ -2583,12 +2656,11 @@ static void plant_agent(struct ecs_world *w, uint32_t slot, uint64_t actor,
 	memset(w->caste[slot], 0, 32);
 	if (set) {
 		if (enter->identity_kind == PROTO_IDENTITY_PLAYER ||
-		    enter->identity_kind == PROTO_IDENTITY_AGENT ||
-		    enter->identity_kind == PROTO_IDENTITY_FAMILY)
+		    enter->identity_kind == PROTO_IDENTITY_AGENT)
 			kind = enter->identity_kind;
 		if (enter->actor_id != 0)
 			w->ident_actor[slot] = enter->actor_id;
-		w->family_id[slot] = enter->family_id;
+		w->family_id[slot] = 0;
 		w->ident_singleton[slot] = enter->singleton;
 		if (enter->caste_len <= 32)
 			caste_len = enter->caste_len;
@@ -2801,7 +2873,10 @@ static void destroy_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 		return;
 	}
 	body = occ[0];
-	if (w->mask[body] & ECS_PLAYER)
+	/* A unit keeps its caste row and its socket. Only a player
+	 * login is closed from this result.
+	 */
+	if (w->caste_id[body] < 1 && (w->mask[body] & ECS_PLAYER))
 		account = w->account[body];
 	destroy_tree(w, body, slot->actor_id, "destroy");
 	store_touch();
@@ -2809,6 +2884,65 @@ static void destroy_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 		finish_account(w, chunk, slot, account, (uint16_t)PROTO_RESULT_OK);
 	else
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+/* Game master. target_id is caste.id. reserved1 is the owner agent
+ * account. The cell rule is the same one CREATE uses. This does not
+ * read the database and it does not write caste or worker_slot.
+ */
+static void spawnunit_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			     const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t spawned;
+	uint16_t code;
+	uint32_t detail;
+	uint64_t id;
+	uint64_t actor;
+	uint64_t owner;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	owner = slot->reserved1;
+	if (!actor_gm(w, who) || slot->target_id == 0 || slot->target_id > 2147483647ull ||
+	    owner < PROTO_AGENT_ACTOR_BASE || owner >= PROTO_PLAYER_OBJECT_BASE) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	if (!cell_enterable(w, ECS_NONE, slot->x, slot->y, &code, &detail)) {
+		finish_action(w, chunk, slot, code, detail);
+		return;
+	}
+	if (w->next_id == 0 || w->next_id > UINT64_MAX - PROTO_UNIT_ACTOR_BASE) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
+	id = w->next_id++;
+	actor = PROTO_UNIT_ACTOR_BASE + id;
+	spawned = ecs_spawn(w, id);
+	if (spawned == ECS_NONE) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
+	place(w, spawned, slot->x, slot->y);
+	ecs_set_kind(w, spawned, RULESET5_KIND_UNIT);
+	w->health[spawned] = 100;
+	w->thirst[spawned] = 0;
+	w->hunger[spawned] = 0;
+	w->ident_kind[spawned] = (uint8_t)PROTO_IDENTITY_AGENT;
+	w->ident_actor[spawned] = actor;
+	w->family_id[spawned] = 0;
+	w->caste_id[spawned] = (uint32_t)slot->target_id;
+	w->owner_account[spawned] = owner;
+	w->mask[spawned] |= ECS_VITALS | ECS_IDENTITY;
+	store_touch();
+	note_created(w, slot->actor_id, id, "spawnunit");
+	note_position(w, slot->actor_id, id, 0, 0, 0, slot->x, slot->y);
+	note_vitals(w, slot->actor_id, spawned);
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
 
 static void create_action(struct ecs_world *w, struct proto_map_chunk *chunk,
@@ -3704,7 +3838,8 @@ static void cap_move(struct ecs_world *w, struct proto_map_chunk *chunk,
 
 	cap_note(&act, slot, form);
 	act.target_id = form->target;
-	self = player_slot(w, slot->actor_id);
+	/* Same body a direct step uses. A unit actor is not a login. */
+	self = actor_body(w, slot->actor_id);
 	if (self == ECS_NONE || (w->mask[self] & ECS_POS) == 0) {
 		finish_action(w, chunk, &act, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
 		return;
@@ -3829,6 +3964,7 @@ static void ruleset5_apply(void *state, const struct proto_action *slot)
 	    slot->action_id != (uint16_t)PROTO_ACTION_LEAVE &&
 	    slot->action_id != (uint16_t)PROTO_ACTION_TRACE_MODE &&
 	    slot->action_id != (uint16_t)PROTO_ACTION_TRACE_TARGET &&
+	    slot->action_id != (uint16_t)PROTO_ACTION_SPAWNUNIT &&
 	    !gm_edit(slot->action_id)) {
 		finish_action(rs5, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
 		return;
@@ -3854,6 +3990,8 @@ static void ruleset5_apply(void *state, const struct proto_action *slot)
 		destroy_action(rs5, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_CREATE)
 		create_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_SPAWNUNIT)
+		spawnunit_action(rs5, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_MODIFY_TERRAIN)
 		terrain_action(rs5, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_PICKUP)
@@ -4063,7 +4201,8 @@ static int emit_entity(struct rs5_buf *b, const struct ecs_world *w, uint32_t sl
 		ident.kind = w->ident_kind[slot];
 		ident.singleton = w->ident_singleton[slot];
 		ident.caste_len = w->caste_len[slot];
-		ident.family_id = w->family_id[slot];
+		ident.caste_id = w->caste_id[slot];
+		ident.family_id = 0;
 		ident.actor_id = w->ident_actor[slot];
 		if (ident.caste_len > 32)
 			ident.caste_len = 0;

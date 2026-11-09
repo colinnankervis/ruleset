@@ -58,7 +58,9 @@ struct ecs_world {
 	uint8_t ident_kind[ECS_MAX];
 	uint8_t ident_singleton[ECS_MAX];
 	uint16_t caste_len[ECS_MAX];
-	uint64_t family_id[ECS_MAX];
+	uint64_t family_id[ECS_MAX]; /* stays 0. OBJ5 stores the field. */
+	uint32_t caste_id[ECS_MAX]; /* caste.id, or 0 when this is not a unit. */
+	uint64_t owner_account[ECS_MAX]; /* agent account. Not a player login. */
 	uint64_t ident_actor[ECS_MAX];
 	char caste[ECS_MAX][32];
 	uint32_t cell_head[ECS_SIDE * ECS_SIDE];
@@ -232,6 +234,8 @@ static uint32_t ecs_spawn(struct ecs_world *w, uint64_t object_id)
 	w->ident_singleton[slot] = 0;
 	w->caste_len[slot] = 0;
 	w->family_id[slot] = 0;
+	w->caste_id[slot] = 0;
+	w->owner_account[slot] = 0;
 	w->ident_actor[slot] = 0;
 	memset(w->caste[slot], 0, 32);
 	return slot;
@@ -266,6 +270,8 @@ static void ecs_destroy(struct ecs_world *w, uint32_t slot)
 	w->ident_singleton[slot] = 0;
 	w->caste_len[slot] = 0;
 	w->family_id[slot] = 0;
+	w->caste_id[slot] = 0;
+	w->owner_account[slot] = 0;
 	w->ident_actor[slot] = 0;
 	memset(w->caste[slot], 0, 32);
 }
