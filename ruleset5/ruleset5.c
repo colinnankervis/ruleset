@@ -80,6 +80,7 @@ static int tick_latched;
 static uint32_t afford_actor_limit = PROTO_MAP5_AFFORD_ACTORS;
 static struct proto_enter enter_annex;
 static int enter_annex_set;
+static struct proto_scan_text scan_note;
 
 void ruleset5_note_enter(const struct proto_enter *enter)
 {
@@ -89,6 +90,14 @@ void ruleset5_note_enter(const struct proto_enter *enter)
 		return;
 	enter_annex = *enter;
 	enter_annex_set = 1;
+}
+
+void ruleset5_take_scan(struct proto_scan_text *out)
+{
+	if (out == NULL)
+		return;
+	*out = scan_note;
+	memset(&scan_note, 0, sizeof scan_note);
 }
 
 static void take_enter(struct proto_enter *out, int *set)
@@ -866,14 +875,15 @@ static void collect_gm_mark(const struct ecs_world *w, uint32_t self,
 	add_target(out, n, ~0ull, INT32_MIN, INT32_MIN);
 }
 
-/* Kick, destroy, create, and terrain stay listed and still apply
- * while the tick is paused. The collectors publish them only for
- * a game master.
+/* Kick, destroy, scan, create, and terrain stay listed and still
+ * apply while the tick is paused. The collectors publish them
+ * only for a game master. Scan reads the cell and does not edit it.
  */
 static int gm_edit(uint16_t action_id)
 {
 	return action_id == (uint16_t)PROTO_ACTION_KICK ||
 	       action_id == (uint16_t)PROTO_ACTION_DESTROY ||
+	       action_id == (uint16_t)PROTO_ACTION_SCAN ||
 	       action_id == (uint16_t)PROTO_ACTION_CREATE ||
 	       action_id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
 }
@@ -993,6 +1003,7 @@ static const struct {
 	{ (uint16_t)PROTO_ACTION_DEPOSIT, collect_deposit },
 	{ (uint16_t)PROTO_ACTION_KICK, collect_gm_mark },
 	{ (uint16_t)PROTO_ACTION_DESTROY, collect_gm_mark },
+	{ (uint16_t)PROTO_ACTION_SCAN, collect_gm_mark },
 	{ (uint16_t)PROTO_ACTION_CREATE, collect_create },
 	{ (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, collect_terrain },
 	{ (uint16_t)PROTO_ACTION_PICKUP, collect_pickup },
@@ -2810,6 +2821,210 @@ static int near_player(const struct ecs_world *w, uint32_t who, int32_t x, int32
 	return dx <= 1 && dy <= 1;
 }
 
+static void kind_word(uint32_t kind, char *dst, size_t cap)
+{
+	const char *word = NULL;
+
+	if (kind == RULESET5_KIND_DEER)
+		word = "deer";
+	else if (kind == RULESET5_KIND_MEAT)
+		word = "meat";
+	else if (kind == RULESET5_KIND_HALL)
+		word = "hall";
+	else if (kind == RULESET5_KIND_PLAYER)
+		word = "player";
+	else if (kind == RULESET5_KIND_UNIT)
+		word = "unit";
+	if (word != NULL)
+		snprintf(dst, cap, "%s", word);
+	else
+		snprintf(dst, cap, "%u", kind);
+}
+
+static void scan_store(const struct proto_action *slot, const char *text, uint32_t n)
+{
+	memset(&scan_note, 0, sizeof scan_note);
+	scan_note.seq = slot->seq;
+	if (n > PROTO_SCAN_MAX)
+		n = PROTO_SCAN_MAX;
+	scan_note.nbytes = n;
+	if (n != 0 && text != NULL)
+		memcpy(scan_note.bytes, text, n);
+}
+
+struct scan_w {
+	char b[PROTO_SCAN_MAX];
+	uint32_t n;
+	int dropped;
+};
+
+static void scan_line(struct scan_w *buf, const char *line)
+{
+	size_t len;
+
+	if (buf->dropped || line == NULL)
+		return;
+	len = strlen(line);
+	if ((size_t)buf->n + len + 1u > PROTO_SCAN_MAX) {
+		buf->dropped = 1;
+		return;
+	}
+	memcpy(buf->b + buf->n, line, len);
+	buf->n += (uint32_t)len;
+	buf->b[buf->n++] = '\n';
+}
+
+static void scan_finish(struct scan_w *buf, const struct proto_action *slot)
+{
+	if (buf->dropped && (size_t)buf->n + 10u <= PROTO_SCAN_MAX) {
+		memcpy(buf->b + buf->n, "truncated\n", 10);
+		buf->n += 10u;
+	}
+	scan_store(slot, buf->b, buf->n);
+}
+
+static void scan_identity(const struct ecs_world *w, uint32_t slot, char *dst, size_t cap)
+{
+	uint32_t kind = (w->mask[slot] & ECS_KIND) ? w->kind[slot] : 0;
+	char word[16];
+
+	kind_word(kind, word, sizeof word);
+	if (kind == RULESET5_KIND_UNIT)
+		snprintf(dst, cap, "unit %llu actor %llu caste %u owner %llu",
+			 (unsigned long long)w->id[slot],
+			 (unsigned long long)w->ident_actor[slot], w->caste_id[slot],
+			 (unsigned long long)w->owner_account[slot]);
+	else if (kind == RULESET5_KIND_PLAYER)
+		snprintf(dst, cap, "player %llu account %llu",
+			 (unsigned long long)w->id[slot],
+			 (unsigned long long)w->account[slot]);
+	else
+		snprintf(dst, cap, "%s %llu", word, (unsigned long long)w->id[slot]);
+}
+
+static void scan_props(const struct ecs_world *w, uint32_t slot, char *dst, size_t cap)
+{
+	uint32_t kind = (w->mask[slot] & ECS_KIND) ? w->kind[slot] : 0;
+	int n;
+
+	n = snprintf(dst, cap, "at %d,%d kind %u", (int)w->x[slot], (int)w->y[slot], kind);
+	if (n < 0 || (size_t)n >= cap)
+		return;
+	if (w->mask[slot] & ECS_VITALS) {
+		n += snprintf(dst + n, cap - (size_t)n, " health %u thirst %u hunger %u",
+			      w->health[slot], w->thirst[slot], w->hunger[slot]);
+		if (n < 0 || (size_t)n >= cap)
+			return;
+	}
+	if (w->mask[slot] & ECS_QTY) {
+		n += snprintf(dst + n, cap - (size_t)n, " qty %d", (int)w->qty[slot]);
+		if (n < 0 || (size_t)n >= cap)
+			return;
+	}
+	if (w->mask[slot] & ECS_CAP)
+		snprintf(dst + n, cap - (size_t)n, " cap %d", (int)w->capv[slot]);
+}
+
+static void scan_item(const struct ecs_world *w, uint64_t id, char *dst, size_t cap)
+{
+	uint32_t item = ecs_find(w, id);
+	char name[PROTO_MAP5_NAME_MAX + 1u];
+	char word[16];
+	uint16_t len;
+
+	if (item == ECS_NONE) {
+		snprintf(dst, cap, "%llu", (unsigned long long)id);
+		return;
+	}
+	if ((w->mask[item] & ECS_NAME) != 0 && w->name_len[item] > 0) {
+		len = w->name_len[item];
+		if (len > PROTO_MAP5_NAME_MAX)
+			len = (uint16_t)PROTO_MAP5_NAME_MAX;
+		memcpy(name, w->name[item], len);
+		name[len] = '\0';
+	} else {
+		uint32_t kind = (w->mask[item] & ECS_KIND) ? w->kind[item] : 0;
+
+		kind_word(kind, word, sizeof word);
+		snprintf(name, sizeof name, "%s", word);
+	}
+	if (w->mask[item] & ECS_QTY)
+		snprintf(dst, cap, "%s %llu qty %d", name, (unsigned long long)id,
+			 (int)w->qty[item]);
+	else
+		snprintf(dst, cap, "%s %llu", name, (unsigned long long)id);
+}
+
+static void scan_pack(const struct ecs_world *w, uint32_t slot, struct scan_w *buf)
+{
+	char line[192];
+	uint32_t n;
+	uint32_t i;
+
+	if (w->mask[slot] & ECS_INV) {
+		n = w->inv_n[slot];
+		if (n > ECS_INV_CAP)
+			n = ECS_INV_CAP;
+		snprintf(line, sizeof line, "pack %u/%u", n, ECS_INV_CAP);
+		scan_line(buf, line);
+		for (i = 0; i < n; i++) {
+			scan_item(w, w->inv[slot][i], line, sizeof line);
+			scan_line(buf, line);
+		}
+	} else {
+		scan_line(buf, "pack 0");
+	}
+}
+
+/* Game master. The cell is x, y. An empty cell and a cell off the
+ * map are one line and OK. The text is ruleset5_take_scan. This
+ * does not change a column.
+ */
+static void scan_action(struct ecs_world *w, struct proto_map_chunk *chunk,
+			const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t occ[ECS_MAX];
+	uint32_t n;
+	uint32_t i;
+	struct scan_w buf;
+	char line[192];
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		scan_store(slot, NULL, 0);
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!actor_gm(w, who)) {
+		scan_store(slot, NULL, 0);
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	memset(&buf, 0, sizeof buf);
+	n = ecs_at(w, slot->x, slot->y, occ, ECS_MAX);
+	if (n == 0) {
+		snprintf(line, sizeof line, "scan %d %d empty", (int)slot->x, (int)slot->y);
+		scan_line(&buf, line);
+		scan_finish(&buf, slot);
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+		return;
+	}
+	snprintf(line, sizeof line, "scan %d %d", (int)slot->x, (int)slot->y);
+	scan_line(&buf, line);
+	for (i = 0; i < n; i++) {
+		scan_identity(w, occ[i], line, sizeof line);
+		scan_line(&buf, line);
+	}
+	for (i = 0; i < n; i++) {
+		scan_props(w, occ[i], line, sizeof line);
+		scan_line(&buf, line);
+		scan_pack(w, occ[i], &buf);
+	}
+	scan_finish(&buf, slot);
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
 static void kick_action(struct ecs_world *w, struct proto_map_chunk *chunk,
 			const struct proto_action *slot)
 {
@@ -3954,8 +4169,8 @@ static void ruleset5_apply(void *state, const struct proto_action *slot)
 	/* The rest of this tick stays closed after pause or while the
 	 * tick opened paused. Unpause clears the flag for the next
 	 * publish and leaves this batch unapplied. ENTER, LEAVE, the
-	 * trace commands, and a game master's kick, destroy, create,
-	 * and modify-terrain still run.
+	 * trace commands, and a game master's kick, destroy, scan,
+	 * create, and modify-terrain still run.
 	 */
 	if (tick_blocked &&
 	    slot->action_id != (uint16_t)PROTO_ACTION_PAUSE &&
@@ -3988,6 +4203,8 @@ static void ruleset5_apply(void *state, const struct proto_action *slot)
 		kick_action(rs5, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_DESTROY)
 		destroy_action(rs5, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_SCAN)
+		scan_action(rs5, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_CREATE)
 		create_action(rs5, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_SPAWNUNIT)

@@ -2840,11 +2840,13 @@ static void check_edit(const struct sim_ruleset *rs)
 		(uint16_t)PROTO_ACCOUNT_PLAYER, (uint16_t)PROTO_RESULT_OK, 0, "member enter");
 	expect(!legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_CREATE), "member has no create");
 	expect(!legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_KICK), "member has no kick");
+	expect(!legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN), "member has no scan");
 	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
 		(uint16_t)PROTO_ACCOUNT_GAME_MASTER, (uint16_t)PROTO_RESULT_OK, 0, "master enter");
 	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_CREATE), "master create");
 	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_DESTROY), "master destroy");
 	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_KICK), "master kick");
+	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN), "master scan");
 	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN), "master terrain");
 	self = pub_account(image, ACCOUNT);
 	expect(self != NULL, "master body");
@@ -3144,6 +3146,7 @@ static void check_pause(const struct sim_ruleset *rs)
 	expect(made != NULL && made->designation_id == 10, "paused create");
 	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_KICK), "paused kick");
 	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_DESTROY), "paused destroy");
+	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN), "paused scan");
 	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_CREATE), "paused create listed");
 	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN),
 	       "paused terrain");
@@ -3156,6 +3159,7 @@ static void check_pause(const struct sim_ruleset *rs)
 	expect(!legal_has(rs, image, ACCOUNT2, (uint16_t)PROTO_ACTION_UNPAUSE), "member cannot unpause");
 	expect(!legal_has(rs, image, ACCOUNT2, (uint16_t)PROTO_ACTION_KICK), "member has no kick");
 	expect(!legal_has(rs, image, ACCOUNT2, (uint16_t)PROTO_ACTION_DESTROY), "member has no destroy");
+	expect(!legal_has(rs, image, ACCOUNT2, (uint16_t)PROTO_ACTION_SCAN), "member has no scan");
 	expect(!legal_has(rs, image, ACCOUNT2, (uint16_t)PROTO_ACTION_CREATE), "member has no create");
 	expect(!legal_has(rs, image, ACCOUNT2, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN),
 	       "member has no terrain");
@@ -4975,6 +4979,301 @@ done:
 	rmdir(dir);
 }
 
+static int open_near(const struct proto_map_chunk *image, int32_t x, int32_t y,
+		     int32_t avoid_x, int32_t avoid_y, int avoid, int32_t *ox, int32_t *oy)
+{
+	static const int dx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+	static const int dy[8] = {1, 1, 0, -1, -1, -1, 0, 1};
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		int nx = (int)x + dx[i];
+		int ny = (int)y + dy[i];
+
+		if (avoid && nx == (int)avoid_x && ny == (int)avoid_y)
+			continue;
+		if (!open_cell(image, nx, ny))
+			continue;
+		*ox = nx;
+		*oy = ny;
+		return 1;
+	}
+	return 0;
+}
+
+static int find_open(const struct proto_map_chunk *image, int32_t *ox, int32_t *oy)
+{
+	int y;
+	int x;
+
+	for (y = 0; y < SIDE; y++) {
+		for (x = 0; x < SIDE; x++) {
+			if (!open_cell(image, x, y))
+				continue;
+			*ox = x;
+			*oy = y;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void expect_scan(const char *want, const char *what)
+{
+	struct proto_scan_text text;
+	char got[PROTO_SCAN_MAX + 1u];
+
+	memset(&text, 0, sizeof text);
+	ruleset5_take_scan(&text);
+	if (text.nbytes > PROTO_SCAN_MAX)
+		text.nbytes = PROTO_SCAN_MAX;
+	memcpy(got, text.bytes, text.nbytes);
+	got[text.nbytes] = '\0';
+	if (want != NULL && strcmp(got, want) == 0)
+		return;
+	fprintf(stderr, "fail: %s\n got:\n%s want:\n%s", what, got, want != NULL ? want : "");
+	fails++;
+}
+
+static void expect_scan_none(const char *what)
+{
+	struct proto_scan_text text;
+
+	memset(&text, 0, sizeof text);
+	ruleset5_take_scan(&text);
+	expect(text.nbytes == 0, what);
+}
+
+/* The cell readout. A player is refused. A game master reads an
+ * empty cell, the fixture deer, a paused cell, a unit pack, two
+ * bodies on one cell, a dropped meat, and a hall deposit.
+ */
+static void check_scan(const struct sim_ruleset *rs)
+{
+	char dir[] = "/tmp/ruleset5-scan-XXXXXX";
+	char store_path[256];
+	char card[1024];
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	const struct proto_map5_pub *self;
+	const struct proto_map5_pub *pub;
+	const char *deer_card =
+		"scan 6 3\n"
+		"deer 1\n"
+		"at 6,3 kind 10 qty 5 cap 5\n"
+		"pack 0\n";
+	uint32_t owner = (uint32_t)(PROTO_AGENT_ACTOR_BASE + 1ull);
+	uint64_t unit_id = 0;
+	uint64_t actor = 0;
+	uint64_t world = 0;
+	uint64_t first = 0;
+	uint64_t second = 0;
+	uint64_t meat = 0;
+	uint64_t hall_id = 0;
+	uint32_t inv = 0;
+	int32_t ex = 0;
+	int32_t ey = 0;
+	int32_t ux = 0;
+	int32_t uy = 0;
+	int32_t px = 0;
+	int32_t py = 0;
+	int32_t bx = 0;
+	int32_t by = 0;
+	int32_t dx = 0;
+	int32_t dy = 0;
+	int32_t hx = 0;
+	int32_t hy = 0;
+	int n;
+	int i;
+
+	expect(mkdtemp(dir) != NULL, "scan dir");
+	if (dir[0] == '\0')
+		return;
+	snprintf(store_path, sizeof store_path, "%s/grid.str", dir);
+	if (copy_store(store_path) != 0) {
+		expect(0, "scan copy");
+		goto done;
+	}
+	rs->set_persist(0);
+	if (rs->load(store_path, &image, &nbytes) != 0) {
+		expect(0, "scan load");
+		goto done;
+	}
+	ticks = 0;
+	base_gen = ((struct proto_map_chunk *)image)->generation;
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_PLAYER, (uint16_t)PROTO_RESULT_OK, 0, "scan member");
+	expect(!legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN), "player scan hidden");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, 6, 3, 0, 0,
+		(uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, "player scan");
+	expect_scan_none("player scan text");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_GAME_MASTER, (uint16_t)PROTO_RESULT_OK, 0, "scan master");
+	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN), "master scan listed");
+	expect(find_open(image, &ex, &ey), "scan empty cell");
+	n = snprintf(card, sizeof card, "scan %d %d empty\n", (int)ex, (int)ey);
+	expect(n > 0 && (size_t)n < sizeof card, "empty card");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, ex, ey, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "empty scan");
+	expect_scan(card, "empty scan text");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, 10, 10, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "off map scan");
+	expect_scan("scan 10 10 empty\n", "off map scan text");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, 6, 3, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "deer scan");
+	expect_scan(deer_card, "deer scan text");
+
+	rs->set_persist(4);
+	close_tick(rs, image);
+	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_PAUSE, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	expect(legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN), "paused scan listed");
+	world = tail_of(image)->world_version;
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, 6, 3, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "paused deer scan");
+	expect(tail_of(image)->world_version == world, "paused scan leaves world_version");
+	expect_scan(deer_card, "paused deer scan text");
+	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_UNPAUSE, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	rs->set_persist(0);
+
+	expect(open_near(image, 6, 3, 0, 0, 0, &ux, &uy), "unit beside the deer");
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, ux, uy, 4, owner,
+		   (uint16_t)PROTO_RESULT_OK, 4, "scan spawn");
+	pub = pub_cell(image, ux, uy);
+	expect(pub != NULL && pub->designation_id == RULESET5_KIND_UNIT && pub->inventory_count == 0,
+	       "fresh unit");
+	if (pub == NULL)
+		goto done;
+	unit_id = pub->object_id;
+	actor = PROTO_UNIT_ACTOR_BASE + unit_id;
+	n = snprintf(card, sizeof card,
+		     "scan %d %d\n"
+		     "unit %llu actor %llu caste 4 owner %llu\n"
+		     "at %d,%d kind 40 health 100 thirst 0 hunger 0\n"
+		     "pack 0\n",
+		     (int)ux, (int)uy, (unsigned long long)unit_id, (unsigned long long)actor,
+		     (unsigned long long)owner, (int)ux, (int)uy);
+	expect(n > 0 && (size_t)n < sizeof card, "fresh unit card");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, ux, uy, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "fresh unit scan");
+	expect_scan(card, "fresh unit scan text");
+	expect(!legal_has(rs, image, actor, (uint16_t)PROTO_ACTION_SCAN), "unit has no scan");
+	for (i = 0; i < 5; i++)
+		play(rs, image, actor, (uint16_t)PROTO_ACTION_HARVEST, 1, (uint16_t)PROTO_RESULT_OK,
+		     0);
+	pub = pub_cell(image, ux, uy);
+	expect(pub != NULL && pub->inventory_count == 5, "unit holds five meats");
+	if (pub == NULL)
+		goto done;
+	world = tail_of(image)->world_version;
+	inv = pub->inventory_count;
+	n = snprintf(card, sizeof card,
+		     "scan %d %d\n"
+		     "unit %llu actor %llu caste 4 owner %llu\n"
+		     "at %d,%d kind 40 health 100 thirst 0 hunger 0\n"
+		     "pack 5/8\n",
+		     (int)ux, (int)uy, (unsigned long long)unit_id, (unsigned long long)actor,
+		     (unsigned long long)owner, (int)ux, (int)uy);
+	expect(n > 0 && (size_t)n < sizeof card, "packed unit card");
+	for (i = 1; i <= 5 && n > 0 && (size_t)n < sizeof card; i++) {
+		int wrote = snprintf(card + n, sizeof card - (size_t)n, "meat %llu qty 1\n",
+				     (unsigned long long)(unit_id + (uint64_t)i));
+
+		if (wrote < 0 || (size_t)wrote >= sizeof card - (size_t)n) {
+			expect(0, "meat line");
+			break;
+		}
+		n += wrote;
+	}
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, ux, uy, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "packed unit scan");
+	expect(tail_of(image)->world_version == world, "scan leaves world_version");
+	pub = pub_cell(image, ux, uy);
+	expect(pub != NULL && pub->inventory_count == inv, "scan leaves the pack");
+	expect_scan(card, "packed unit scan text");
+
+	expect(find_open(image, &bx, &by), "two body cell");
+	expect(ruleset5_test_place(10, "deer", 4, bx, by, 5, 5, &first) == 0, "place first deer");
+	expect(ruleset5_test_place(10, "deer", 4, bx, by, 5, 5, &second) == 0, "place second deer");
+	n = snprintf(card, sizeof card,
+		     "scan %d %d\n"
+		     "deer %llu\n"
+		     "deer %llu\n"
+		     "at %d,%d kind 10 qty 5 cap 5\n"
+		     "pack 0\n"
+		     "at %d,%d kind 10 qty 5 cap 5\n"
+		     "pack 0\n",
+		     (int)bx, (int)by, (unsigned long long)second, (unsigned long long)first,
+		     (int)bx, (int)by, (int)bx, (int)by);
+	expect(n > 0 && (size_t)n < sizeof card, "two body card");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, bx, by, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "two body scan");
+	expect_scan(card, "two body scan text");
+
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_DESTROY, 2, 4, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "remove fixture hall");
+	self = pub_account(image, ACCOUNT);
+	expect(self != NULL, "scan master body");
+	if (self == NULL)
+		goto done;
+	px = self->x;
+	py = self->y;
+	expect(open_near(image, px, py, 0, 0, 0, &dx, &dy), "drop cell");
+	expect(ruleset5_test_give(ACCOUNT, 11, "meat", 4, 1, &meat) == 0, "scan give meat");
+	close_tick(rs, image);
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_DROP, dx, dy, meat, 0,
+		(uint16_t)PROTO_RESULT_OK, meat, "drop meat");
+	n = snprintf(card, sizeof card,
+		     "scan %d %d\n"
+		     "meat %llu\n"
+		     "at %d,%d kind 11 qty 1\n"
+		     "pack 0\n",
+		     (int)dx, (int)dy, (unsigned long long)meat, (int)dx, (int)dy);
+	expect(n > 0 && (size_t)n < sizeof card, "dropped meat card");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, dx, dy, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "dropped meat scan");
+	expect_scan(card, "dropped meat scan text");
+
+	expect(open_near(image, px, py, dx, dy, 1, &hx, &hy), "hall cell");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_CREATE, hx, hy, 20, 0,
+		(uint16_t)PROTO_RESULT_OK, 20, "scan create hall");
+	pub = pub_cell(image, hx, hy);
+	expect(pub != NULL && pub->designation_id == RULESET5_KIND_HALL, "created hall");
+	if (pub == NULL)
+		goto done;
+	hall_id = pub->object_id;
+	n = snprintf(card, sizeof card,
+		     "scan %d %d\n"
+		     "hall %llu\n"
+		     "at %d,%d kind 20 qty 0 cap 100\n"
+		     "pack 0/8\n",
+		     (int)hx, (int)hy, (unsigned long long)hall_id, (int)hx, (int)hy);
+	expect(n > 0 && (size_t)n < sizeof card, "fresh hall card");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, hx, hy, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "fresh hall scan");
+	expect_scan(card, "fresh hall scan text");
+	expect(ruleset5_test_give(ACCOUNT, 11, "meat", 4, 1, &meat) == 0, "hall give meat");
+	close_tick(rs, image);
+	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_DEPOSIT, meat, (uint16_t)PROTO_RESULT_OK, 0);
+	n = snprintf(card, sizeof card,
+		     "scan %d %d\n"
+		     "hall %llu\n"
+		     "at %d,%d kind 20 qty 1 cap 100\n"
+		     "pack 1/8\n"
+		     "meat %llu qty 1\n",
+		     (int)hx, (int)hy, (unsigned long long)hall_id, (int)hx, (int)hy,
+		     (unsigned long long)meat);
+	expect(n > 0 && (size_t)n < sizeof card, "stocked hall card");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SCAN, hx, hy, 0, 0,
+		(uint16_t)PROTO_RESULT_OK, 0, "stocked hall scan");
+	expect_scan(card, "stocked hall scan text");
+done:
+	if (rs->set_persist != NULL)
+		rs->set_persist(0);
+	free(image);
+	unlink(store_path);
+	rmdir(dir);
+}
+
 int main(void)
 {
 	const struct sim_ruleset *rs = sim_ruleset5_export();
@@ -5005,6 +5304,7 @@ int main(void)
 	check_delta(rs);
 	check_capability(rs);
 	check_spawnunit(rs);
+	check_scan(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d checks failed\n", fails);
 		return 1;
