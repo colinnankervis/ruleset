@@ -28,7 +28,7 @@ flush is the persistence switch (name unchanged):
 
 ## Isolation
 
-Ruleset5 path is untouched. All window extraction, new header fields, and 100×100 assumptions live only in the ruleset6 implementation.
+Ruleset5 path is untouched. All window extraction, new header fields, and 100×100 assumptions live only in the ruleset6 implementation. ruleset5 still stores `family_id` on the object record and writes it 0. STR, MAP, and OBJ family fields stay until the MAP6 pass. Do not strip them in a ruleset5 edit.
 
 ## Out of scope
 
