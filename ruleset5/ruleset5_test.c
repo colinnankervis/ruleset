@@ -4925,6 +4925,7 @@ static void check_spawnunit(const struct sim_ruleset *rs)
 		{
 			const struct proto_map_chunk *chunk = image;
 			const struct proto_map_object *deer = wire_object(image, 1);
+			const struct proto_map5_pub *stepped = pub_id(chunk, object_id);
 			const struct proto_map5_tail *tail;
 			const struct proto_map5_result *row;
 			struct proto_action slot;
@@ -4934,15 +4935,16 @@ static void check_spawnunit(const struct sim_ruleset *rs)
 			int32_t dx;
 			int32_t dy;
 
-			expect(deer != NULL, "unit deer");
-			if (deer == NULL)
+			expect(deer != NULL && stepped != NULL, "unit deer");
+			if (deer == NULL || stepped == NULL)
 				goto done;
 			dx = nx > deer->x ? nx - deer->x : deer->x - nx;
 			dy = ny > deer->y ? ny - deer->y : deer->y - ny;
 			far = dx > 1 || dy > 1;
 			tail = tail_of(chunk);
-			cn = cap_text(text, sizeof text, 1, tail->sim_tick, tail->world_version, 0,
-				      tail->sim_tick + 8ull, "move-to", 1, "unit-token");
+			cn = cap_text(text, sizeof text, 1, tail->sim_tick, tail->world_version,
+				      stepped->agent_version, tail->sim_tick + 8ull, "move-to", 1,
+				      "unit-token");
 			expect(cn > 0, "unit move packet");
 			memset(&slot, 0, sizeof slot);
 			slot.seq = seq_next++;
@@ -5274,6 +5276,476 @@ done:
 	rmdir(dir);
 }
 
+/* pub_account cannot see a unit. Walk by object id instead. */
+static int walk_body(const struct sim_ruleset *rs, void *image, uint64_t actor, uint64_t object_id,
+		     int tx, int ty)
+{
+	uint32_t terrain[SIDE][SIDE];
+	const struct proto_map5_pub *self = pub_id(image, object_id);
+	uint16_t dirs[SIDE * SIDE];
+	uint16_t best[SIDE * SIDE];
+	int best_n = SIDE * SIDE + 1;
+	int found = 0;
+	int x;
+	int y;
+	int i;
+
+	if (self == NULL)
+		return 0;
+	fill_terrain(image, terrain);
+	fill_blocked(image, self->object_id);
+	for (y = 0; y < SIDE; y++) {
+		for (x = 0; x < SIDE; x++) {
+			int dx = x > tx ? x - tx : tx - x;
+			int dy = y > ty ? y - ty : ty - y;
+			int n;
+
+			if (dx != 1 || dy != 1 || !can_enter(terrain, x, y))
+				continue;
+			if (!cell_has_away(terrain, x, y, tx, ty))
+				continue;
+			n = path_to(terrain, self->x, self->y, x, y, dirs, SIDE * SIDE);
+			if (n < 0 || n >= best_n)
+				continue;
+			best_n = n;
+			found = 1;
+			if (n > 0)
+				memcpy(best, dirs, (size_t)n * sizeof best[0]);
+		}
+	}
+	if (!found)
+		return 0;
+	for (i = 0; i < best_n; i++)
+		play(rs, image, actor, best[i], 0, (uint16_t)PROTO_RESULT_OK, 0);
+	self = pub_id(image, object_id);
+	return self != NULL && cheby(self->x, self->y, tx, ty) == 1 && self->x != tx &&
+	       self->y != ty;
+}
+
+/* A unit pack is keyed by the unit actor id. The player pack and the
+ * hall stay as they were.
+ */
+static void check_unit_pack(const struct sim_ruleset *rs)
+{
+	char dir[] = "/tmp/ruleset5-pack-XXXXXX";
+	char store_path[256];
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	const struct proto_map5_pub *pub;
+	const struct proto_map5_pub *player;
+	const struct proto_map5_pub *hall;
+	const struct proto_map5_pub *deer;
+	const struct proto_map5_cargo_pack *pack;
+	const struct proto_map5_cargo_pack *player_pack;
+	const struct proto_map_chunk *chunk;
+	const struct proto_map5_result *row;
+	uint32_t owner = (uint32_t)(PROTO_AGENT_ACTOR_BASE + 1ull);
+	uint32_t player_count = 0;
+	uint32_t hall_inv = 0;
+	uint64_t object_id = 0;
+	uint64_t actor = 0;
+	uint64_t meat = 0;
+	uint64_t version = 0;
+	int32_t ux = 0;
+	int32_t uy = 0;
+	int32_t dx = 0;
+	int32_t dy = 0;
+	int stood;
+
+	expect(mkdtemp(dir) != NULL, "pack dir");
+	if (dir[0] == '\0')
+		return;
+	snprintf(store_path, sizeof store_path, "%s/grid.str", dir);
+	if (copy_store(store_path) != 0) {
+		expect(0, "pack copy");
+		goto done;
+	}
+	rs->set_persist(0);
+	if (rs->load(store_path, &image, &nbytes) != 0) {
+		expect(0, "pack load");
+		goto done;
+	}
+	ticks = 0;
+	base_gen = ((struct proto_map_chunk *)image)->generation;
+	chunk = image;
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_PLAYER, (uint16_t)PROTO_RESULT_OK, 0, "pack member");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_GAME_MASTER, (uint16_t)PROTO_RESULT_OK, 0, "pack master");
+	deer = pub_named(chunk, "deer");
+	hall = pub_named(chunk, "hall");
+	player = pub_account(chunk, ACCOUNT);
+	player_pack = pack_of(chunk, ACCOUNT);
+	expect(deer != NULL && hall != NULL && player != NULL && player_pack != NULL, "pack cast");
+	if (deer == NULL || hall == NULL || player == NULL || player_pack == NULL)
+		goto done;
+	player_count = player_pack->count;
+	expect(pack_of(chunk, hall->object_id) == NULL, "hall has no pack");
+	expect(open_near(chunk, deer->x, deer->y, 0, 0, 0, &ux, &uy), "pack cell");
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, ux, uy, 7, owner,
+		   (uint16_t)PROTO_RESULT_OK, 7, "pack spawn");
+	pub = pub_cell(chunk, ux, uy);
+	expect(pub != NULL && pub->account_id == 0 && pub->designation_id == RULESET5_KIND_UNIT,
+	       "unit pub before harvest");
+	if (pub == NULL)
+		goto done;
+	object_id = pub->object_id;
+	actor = PROTO_UNIT_ACTOR_BASE + object_id;
+	expect(pack_of(chunk, actor) == NULL, "unit has no pack yet");
+	version = pub->agent_version;
+	expect(!legal_has(rs, chunk, actor, (uint16_t)PROTO_ACTION_DROP), "drop waits for an item");
+	expect(!legal_has(rs, chunk, actor, (uint16_t)PROTO_ACTION_DEPOSIT), "deposit waits");
+	expect(!legal_has(rs, chunk, actor, (uint16_t)PROTO_ACTION_SCAN), "unit scan stays off");
+	expect(!legal_has(rs, chunk, actor, (uint16_t)PROTO_ACTION_KICK), "unit kick stays off");
+	play(rs, image, actor, (uint16_t)PROTO_ACTION_HARVEST, deer->object_id,
+	     (uint16_t)PROTO_RESULT_OK, 0);
+	pub = pub_id(chunk, object_id);
+	pack = pack_of(chunk, actor);
+	player_pack = pack_of(chunk, ACCOUNT);
+	expect(pub != NULL && pub->account_id == 0, "unit account stays 0");
+	expect(pub != NULL && pub->agent_version == version + 1ull, "harvest bumps the unit");
+	expect(pack != NULL && pack->account_id == actor && pack->count == 1, "unit pack");
+	expect(pack != NULL && pack->items[0].designation_id == (uint32_t)RULESET5_KIND_MEAT,
+	       "unit meat");
+	expect(player_pack != NULL && player_pack->count == player_count &&
+		       player_pack->account_id == ACCOUNT,
+	       "player pack unchanged");
+	expect(pack_of(chunk, hall->object_id) == NULL, "hall still has no pack");
+	if (pub == NULL || pack == NULL || tail_of(chunk)->result_count < 1)
+		goto done;
+	meat = pack->items[0].object_id;
+	row = &results_of(chunk)[tail_of(chunk)->result_count - 1u];
+	expect(row->actor_id == actor && row->agent_version == pub->agent_version,
+	       "unit result version");
+	{
+		int drop_cell = open_near(chunk, pub->x, pub->y, deer->x, deer->y, 1, &dx, &dy);
+
+		expect(drop_cell, "drop cell");
+		if (!drop_cell)
+			goto done;
+	}
+	expect(legal_has(rs, chunk, actor, (uint16_t)PROTO_ACTION_DROP), "unit drop listed");
+	play_at(rs, image, actor, (uint16_t)PROTO_ACTION_DROP, dx, dy, meat, 0,
+		(uint16_t)PROTO_RESULT_OK, meat, "unit drop");
+	pack = pack_of(chunk, actor);
+	expect(pack != NULL && pack->count == 0 && pack->account_id == actor, "empty pack stays");
+	expect(legal_has(rs, chunk, actor, (uint16_t)PROTO_ACTION_PICKUP), "unit pickup listed");
+	play_at(rs, image, actor, (uint16_t)PROTO_ACTION_PICKUP, dx, dy, meat, 0,
+		(uint16_t)PROTO_RESULT_OK, meat, "unit pickup");
+	pack = pack_of(chunk, actor);
+	expect(pack != NULL && pack->count == 1 && pack->items[0].object_id == meat, "picked up");
+	stood = walk_body(rs, image, actor, object_id, hall->x, hall->y);
+	expect(stood, "unit beside the hall");
+	if (!stood)
+		goto done;
+	hall = pub_named(chunk, "hall");
+	expect(hall != NULL, "hall remains");
+	if (hall == NULL)
+		goto done;
+	hall_inv = hall->inventory_count;
+	expect(legal_has(rs, chunk, actor, (uint16_t)PROTO_ACTION_DEPOSIT), "unit deposit listed");
+	play(rs, image, actor, (uint16_t)PROTO_ACTION_DEPOSIT, meat, (uint16_t)PROTO_RESULT_OK, 0);
+	pack = pack_of(chunk, actor);
+	hall = pub_named(chunk, "hall");
+	player_pack = pack_of(chunk, ACCOUNT);
+	pub = pub_id(chunk, object_id);
+	expect(pack != NULL && pack->count == 0 && pack->account_id == actor, "deposited pack stays");
+	expect(hall != NULL && hall->inventory_count == hall_inv + 1u, "hall took the meat");
+	expect(hall != NULL && pack_of(chunk, hall->object_id) == NULL, "hall pack stays absent");
+	expect(pub != NULL && pub->account_id == 0, "unit account after deposit");
+	expect(player_pack != NULL && player_pack->count == player_count &&
+		       player_pack->account_id == ACCOUNT,
+	       "player pack after the unit");
+done:
+	if (rs->set_persist != NULL)
+		rs->set_persist(0);
+	free(image);
+	unlink(store_path);
+	rmdir(dir);
+}
+
+static int open_step(const struct proto_map_chunk *image, int32_t x, int32_t y, int32_t *nx,
+		     int32_t *ny, uint16_t *dir)
+{
+	static const int dx[4] = {0, -1, 0, 1};
+	static const int dy[4] = {1, 0, -1, 0};
+	static const uint16_t act[4] = {
+		(uint16_t)PROTO_ACTION_W, (uint16_t)PROTO_ACTION_A,
+		(uint16_t)PROTO_ACTION_S, (uint16_t)PROTO_ACTION_D
+	};
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		int tx = (int)x + dx[i];
+		int ty = (int)y + dy[i];
+
+		if (!open_cell(image, tx, ty))
+			continue;
+		*nx = tx;
+		*ny = ty;
+		*dir = act[i];
+		return 1;
+	}
+	return 0;
+}
+
+static int cell_with_step(const struct proto_map_chunk *image, int32_t *x, int32_t *y,
+			  uint16_t *dir)
+{
+	int32_t sy;
+	int32_t sx;
+
+	for (sy = 1; sy < SIDE - 1; sy++) {
+		for (sx = 1; sx < SIDE - 1; sx++) {
+			int32_t nx;
+			int32_t ny;
+
+			if (!open_cell(image, sx, sy))
+				continue;
+			if (!open_cell(image, sx, sy + 1) || !open_cell(image, sx - 1, sy) ||
+			    !open_cell(image, sx, sy - 1) || !open_cell(image, sx + 1, sy))
+				continue;
+			if (!open_step(image, sx, sy, &nx, &ny, dir))
+				continue;
+			*x = sx;
+			*y = sy;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static uint32_t caste_count(const struct proto_map_chunk *image, uint32_t caste)
+{
+	const struct proto_map_object *objects;
+	uint32_t i;
+	uint32_t n = 0;
+
+	objects = (const struct proto_map_object *)((const unsigned char *)(image + 1) +
+						    (size_t)image->cell_count *
+							    sizeof(struct proto_map5_cell));
+	for (i = 0; i < image->object_count && i < PROTO_MAP5_OBJECT_CAP; i++) {
+		if (objects[i].designation_id == (uint32_t)RULESET5_KIND_UNIT &&
+		    objects[i].caste_id == caste)
+			n++;
+	}
+	return n;
+}
+
+static int cap_on(const struct sim_ruleset *rs, void *image, uint64_t actor, uint64_t world,
+		  uint64_t agent, uint64_t target, const char *token, uint16_t *code,
+		  uint32_t *flag)
+{
+	char text[512];
+	struct proto_action slot;
+	const struct proto_map_chunk *chunk = image;
+	const struct proto_map5_tail *tail = tail_of(chunk);
+	const struct proto_map5_result *row;
+	int n;
+
+	n = cap_text(text, sizeof text, 1, tail->sim_tick, world, agent, tail->sim_tick + 8ull,
+		     "move-to", target, token);
+	if (n <= 0)
+		return -1;
+	memset(&slot, 0, sizeof slot);
+	slot.seq = seq_next++;
+	slot.actor_id = actor;
+	slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+	ruleset5_apply_capability(image, &slot, (const uint8_t *)text, (uint32_t)n);
+	close_tick(rs, image);
+	tail = tail_of(chunk);
+	if (tail->result_count < 1)
+		return -1;
+	row = &results_of(chunk)[tail->result_count - 1u];
+	*code = row->result_code;
+	*flag = row->reserved1;
+	return 0;
+}
+
+/* Sixteen living units of one caste is the caste cap. Players plus
+ * living units fill the actor limit. A capability is stale against
+ * that body's own counter.
+ */
+static void check_actor_views(const struct sim_ruleset *rs)
+{
+	char dir[] = "/tmp/ruleset5-views-XXXXXX";
+	char store_path[256];
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	const struct proto_map_chunk *chunk;
+	const struct proto_map5_pub *pub;
+	const struct proto_map5_pub *deer;
+	uint32_t owner = (uint32_t)(PROTO_AGENT_ACTOR_BASE + 1ull);
+	uint64_t actor7 = 0;
+	uint64_t actor8 = 0;
+	uint64_t deer_id = 0;
+	uint64_t born = 0;
+	uint64_t stepped = 0;
+	uint64_t other = 0;
+	uint64_t last_id = 0;
+	uint64_t world;
+	int32_t sx = 0;
+	int32_t sy = 0;
+	int32_t nx = 0;
+	int32_t ny = 0;
+	int32_t ox = 0;
+	int32_t oy = 0;
+	int32_t px = 0;
+	int32_t py = 0;
+	uint16_t step = 0;
+	uint16_t code = 0;
+	uint32_t flag = 0;
+	int guard;
+
+	expect(mkdtemp(dir) != NULL, "views dir");
+	if (dir[0] == '\0')
+		return;
+	snprintf(store_path, sizeof store_path, "%s/grid.str", dir);
+	if (copy_store(store_path) != 0) {
+		expect(0, "views copy");
+		goto done;
+	}
+	rs->set_persist(0);
+	if (rs->load(store_path, &image, &nbytes) != 0) {
+		expect(0, "views load");
+		goto done;
+	}
+	ticks = 0;
+	base_gen = ((struct proto_map_chunk *)image)->generation;
+	chunk = image;
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_PLAYER, (uint16_t)PROTO_RESULT_OK, 0, "views member");
+	play_at(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+		(uint16_t)PROTO_ACCOUNT_GAME_MASTER, (uint16_t)PROTO_RESULT_OK, 0, "views master");
+	deer = pub_named(chunk, "deer");
+	expect(deer != NULL, "views deer");
+	expect(cell_with_step(chunk, &sx, &sy, &step), "views step cell");
+	if (deer == NULL || !cell_with_step(chunk, &sx, &sy, &step))
+		goto done;
+	deer_id = deer->object_id;
+	expect(ruleset5_test_set_actor_limit(2) == 0, "actor limit two");
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, sx, sy, 7, owner,
+		   (uint16_t)PROTO_RESULT_OK, 7, "limit spawn");
+	pub = pub_cell(chunk, sx, sy);
+	expect(pub != NULL && pub->designation_id == (uint32_t)RULESET5_KIND_UNIT &&
+		       pub->account_id == 0 && pub->agent_version >= 1u,
+	       "first unit counter");
+	if (pub == NULL || pub->agent_version < 1u)
+		goto done;
+	actor7 = PROTO_UNIT_ACTOR_BASE + pub->object_id;
+	born = pub->agent_version;
+	last_id = pub->object_id;
+	expect(find_open(chunk, &ox, &oy), "second caste cell");
+	if (!find_open(chunk, &ox, &oy))
+		goto done;
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, ox, oy, 8, owner,
+		   (uint16_t)PROTO_RESULT_FULL, 8, "actor limit");
+	expect(pub_cell(chunk, ox, oy) == NULL,
+	       "unit spawn full when players plus units fill the actor limit");
+	expect(ruleset5_test_set_actor_limit(PROTO_MAP5_AFFORD_ACTORS) == 0, "actor limit restored");
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, ox, oy, 8, owner,
+		   (uint16_t)PROTO_RESULT_OK, 8, "other caste");
+	pub = pub_cell(chunk, ox, oy);
+	expect(pub != NULL && pub->agent_version >= 1u, "other caste counter");
+	expect(pub != NULL && wire_object(chunk, pub->object_id) != NULL &&
+		       wire_object(chunk, pub->object_id)->caste_id == 8,
+	       "other caste body");
+	if (pub == NULL || pub->agent_version < 1u)
+		goto done;
+	actor8 = PROTO_UNIT_ACTOR_BASE + pub->object_id;
+	other = pub->agent_version;
+	if (pub->object_id > last_id)
+		last_id = pub->object_id;
+	pub = pub_cell(chunk, sx, sy);
+	expect(pub != NULL, "first unit stays");
+	if (pub == NULL)
+		goto done;
+	px = pub->x;
+	py = pub->y;
+	expect(open_step(chunk, px, py, &nx, &ny, &step), "unit has a step");
+	if (!open_step(chunk, px, py, &nx, &ny, &step))
+		goto done;
+	play(rs, image, actor7, step, 0, (uint16_t)PROTO_RESULT_OK, 0);
+	pub = pub_id(chunk, actor7 - PROTO_UNIT_ACTOR_BASE);
+	expect(pub != NULL && pub->x == nx && pub->y == ny && pub->agent_version == born + 1ull,
+	       "step bumps that unit");
+	if (pub == NULL)
+		goto done;
+	stepped = pub->agent_version;
+	expect(stepped > other, "the stepped unit is ahead of the other");
+	world = tail_of(chunk)->world_version;
+	expect(cap_on(rs, image, actor7, world, born, deer_id, "own-behind", &code, &flag) == 0,
+	       "behind packet");
+	pub = pub_id(chunk, actor7 - PROTO_UNIT_ACTOR_BASE);
+	expect(pub != NULL && pub->x == nx && pub->y == ny, "stale unit stays");
+	expect(code == (uint16_t)PROTO_VIEW_REJECT_STALE && flag == 1u,
+	       "unit behind its own counter is stale");
+	world = tail_of(chunk)->world_version;
+	expect(cap_on(rs, image, actor8, world, other - 1ull, deer_id, "other-behind", &code,
+		      &flag) == 0,
+	       "other behind packet");
+	pub = pub_cell(chunk, ox, oy);
+	expect(pub != NULL && pub->object_id == actor8 - PROTO_UNIT_ACTOR_BASE, "other stays put");
+	expect(code == (uint16_t)PROTO_VIEW_REJECT_STALE && flag == 1u, "other behind is stale");
+	world = tail_of(chunk)->world_version;
+	expect(cap_on(rs, image, actor7, world, other, deer_id, "borrowed", &code, &flag) == 0,
+	       "borrowed packet");
+	pub = pub_id(chunk, actor7 - PROTO_UNIT_ACTOR_BASE);
+	expect(pub != NULL && pub->x == nx && pub->y == ny && pub->agent_version == stepped,
+	       "borrowed counter does not move the unit");
+	expect(code == (uint16_t)PROTO_VIEW_REJECT_STALE && flag == 1u,
+	       "unit does not inherit the other body's counter");
+	world = tail_of(chunk)->world_version;
+	expect(cap_on(rs, image, actor8, world, other, deer_id, "other-own", &code, &flag) == 0,
+	       "other own packet");
+	expect(code == (uint16_t)PROTO_RESULT_OK && flag == 0u,
+	       "unit stamped with its own counter is accepted");
+	world = tail_of(chunk)->world_version;
+	expect(cap_on(rs, image, actor7, world, stepped, deer_id, "stepped-own", &code, &flag) == 0,
+	       "stepped own packet");
+	expect(code == (uint16_t)PROTO_RESULT_OK && flag == 0u, "stepped unit accepts its counter");
+	for (guard = 0; caste_count(chunk, 7) < PROTO_ACTOR_CAP && guard < (int)PROTO_ACTOR_CAP;
+	     guard++) {
+		int32_t cx;
+		int32_t cy;
+
+		if (!find_open(chunk, &cx, &cy)) {
+			expect(0, "room for a caste body");
+			goto done;
+		}
+		play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, cx, cy, 7, owner,
+			   (uint16_t)PROTO_RESULT_OK, 7, "caste body");
+		pub = pub_cell(chunk, cx, cy);
+		expect(pub != NULL && wire_object(chunk, pub->object_id) != NULL &&
+			       wire_object(chunk, pub->object_id)->caste_id == 7,
+		       "caste body placed");
+		if (pub == NULL)
+			goto done;
+		if (pub->object_id > last_id)
+			last_id = pub->object_id;
+	}
+	expect(caste_count(chunk, 7) == PROTO_ACTOR_CAP, "sixteen of one caste");
+	if (!find_open(chunk, &ox, &oy)) {
+		expect(0, "seventeenth cell");
+		goto done;
+	}
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, ox, oy, 7, owner,
+		   (uint16_t)PROTO_RESULT_FULL, 7, "caste full");
+	expect(pub_cell(chunk, ox, oy) == NULL, "seventeenth cell stays empty");
+	expect(caste_count(chunk, 7) == PROTO_ACTOR_CAP, "seventeenth unit of one caste is full");
+	play_owner(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_SPAWNUNIT, ox, oy, 9, owner,
+		   (uint16_t)PROTO_RESULT_OK, 9, "id after refuse");
+	pub = pub_cell(chunk, ox, oy);
+	expect(pub != NULL && pub->object_id == last_id + 1ull, "a refused spawn does not take an id");
+done:
+	ruleset5_test_set_actor_limit(PROTO_MAP5_AFFORD_ACTORS);
+	if (rs->set_persist != NULL)
+		rs->set_persist(0);
+	free(image);
+	unlink(store_path);
+	rmdir(dir);
+}
+
 int main(void)
 {
 	const struct sim_ruleset *rs = sim_ruleset5_export();
@@ -5305,6 +5777,8 @@ int main(void)
 	check_capability(rs);
 	check_spawnunit(rs);
 	check_scan(rs);
+	check_unit_pack(rs);
+	check_actor_views(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d checks failed\n", fails);
 		return 1;
