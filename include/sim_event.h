@@ -77,6 +77,13 @@ void ruleset5_clock(uint64_t *tick, uint64_t *gen, uint64_t *world);
 /* The next project() writes a full snapshot. */
 void ruleset5_request_full(void);
 
+typedef void (*ruleset6_log_fn)(const struct sim_event *ev);
+
+void ruleset6_set_log(ruleset6_log_fn fn);
+void ruleset6_set_trace(int on);
+void ruleset6_clock(uint64_t *tick, uint64_t *gen, uint64_t *world);
+void ruleset6_request_full(void);
+
 static inline int sim_event_rank(uint16_t kind)
 {
 	switch (kind) {
