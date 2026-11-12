@@ -1,13 +1,39 @@
 # Ruleset 6
 
-Server-side ruleset. Static library exporting sim_ruleset6_export.
-Layout follows ruleset5/ exactly.
+Server-side ruleset. Static library exporting `sim_ruleset6_export`. The body is `ruleset6/ruleset6.c`. `ecs.h` in that directory is the entity store. The hook table is `protocol/rulesets/ruleset_contract.h`. This library implements `load`, `apply`, `legal_actions`, and `save`. It does not redefine that struct.
 
-All Ruleset 5 actions, predicates, components, affordance/cargo/result layouts, and per-actor_id view slicing are carried forward.
-STR6 (MAP6 + OBJ6) replaces STR5.
-world_gen is constant; per-cell watermark is sim_tick written on every cell modification.
+The live store is one STR6 file. The cells section is MAP6 version 1. The entity section is OBJ6 version 1. Component records match the OBJ5 layout. `world_gen` is copied from the cells header and is not changed. A cell write stores the current `sim_tick` in that cell's watermark. The published image is the whole world. Communication extracts the centered 9×9.
 
-Phase 1 publishes the centered 9×9 viewport (actor at local 4,4) with origin/offset, publisher tag, world_gen, and watermarks.
+Kinds are the macros in `protocol/rulesets/ruleset6.h`: deer 10, meat 11, hall 20, player 30, unit 40. Action ids are `protocol/queue/queue.h`. The actions this map offers are `afford_regs[]` in `ruleset6.c`.
+
+## Enter, leave, and movement
+
+A destination cell is enterable when it exists, its terrain is not water (1) or mountain (5), and no other positioned entity stands on it. A missing cell or blocked terrain returns `REJECTED`, and the terrain id is the detail for water and mountain. Another body returns `NOT_AFFORDED`. W, A, S, and D step one cell. The movement callback checks that the destination is still in the published map, then runs the same predicate.
+
+ENTER creates the player entity on an enterable cell and stores the account component. A second ENTER for that account leaves the entity where it is. When the positioned-player cap is already full, ENTER returns `FULL` and does not spawn. With flush off, LEAVE destroys that entity and the items it still holds. With flush on, LEAVE keeps the entity, its cell, its inventory, and its account component. The game-master bit is cleared on LEAVE and is not written to the store.
+
+## Harvest, deposit, pickup, and drop
+
+Range is Chebyshev distance at most 1. Harvest requires a positioned deer, quantity above 0, and room in the actor's inventory. It decreases that quantity by one and appends a contained meat item. Quantity 0 destroys the deer. An empty deer returns `EMPTY`. A full pack returns `FULL`.
+
+Deposit's `target_id` is the carried item. `x` and `y` on that command are 0. The hall is the single positioned hall in range. Any other count is not offered, and apply returns `NOT_AFFORDED`. The hall accepts the item when the quantity fits in its capacity and it has a free id slot. There is no kind filter and no stacking. An id that is not in the pack returns `NOT_AFFORDED`. A hall that cannot accept the item returns `FULL`.
+
+Pickup and drop use the same range. Pickup takes a positioned item that is not a deer, a hall, or a player, and only when the pack has a free slot. Drop places a carried item on an empty cell. The actor's own cell is occupied. Terrain does not decide a drop.
+
+A unit may W, A, S, D, harvest, deposit, pickup, and drop. It is not a game master. `spawnunit` is the game-master action that creates one. `bump_agent` advances that body's `agent_version` on a change to its position, pack, or vitals. `bump_world` advances `world_version` on a change other observers can see. Neither counter is `generation` or `sim_tick`.
+
+`move-to` is one cardinal step on the full grid. Already within Chebyshev 1 returns success and does not move and does not bump a version. No step returns not afforded. The worker's own 9×9 search is not this walk.
+
+## Other actions
+
+`afford_regs[]` also registers kick, destroy, scan, create, modify-terrain, pause, unpause, trace-mode, and trace-target. Kick, destroy, scan, create, and modify-terrain are offered to a game master. Create places a deer or a hall on an empty enterable cell. Modify-terrain sets terrain 1 through 5 and leaves occupants. Scan does not change the map. Pause is the switch in `set_persist`, not a store field. While the tick is paused, movement, harvest, deposit, pickup, and drop are not afforded. Enter, leave, the trace commands, `spawnunit`, and those game-master edits still apply. Trace commands are offered only while `simulation_trace` is on. They do not change the map or the store.
+
+`legal_actions` on the hook still takes `const struct proto_map_chunk *`. This body casts that pointer to `struct proto_map6_chunk *`. `cell_count` is not at the same offset in the two headers. Do not read a MAP6 count through `proto_map_chunk`.
+
+## Persistence
+
+`set_persist` bit 0 is the `flush` key. The simulation calls it once at startup, before load. `0` is off. `1` is on. The value `objects` is not accepted. Flush off reads the store once and does not write. Flush on copies the cells and the entities on the world thread into one STR6 buffer. The simulation flush thread writes that buffer. The affordance block, the cargo block, and the result records are not in the file. Bits 1 and 2 of the same call are the pause switch. Pause is not written to the store.
+
 Belief maps and the message process are outside this library.
 
-flush semantics are identical to Ruleset 5.
+Ruleset 5 remains in `ruleset5/` and is not the live store. Its file is STR5, a 10×10 MAP5 world. Do not add behavior there, and do not delete it unless asked.
