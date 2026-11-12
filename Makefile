@@ -5,7 +5,7 @@ CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I../protocol -Iinclude -
 
 .PHONY: all test clean
 
-all: build/libruleset5.a build/libruleset6.a build/map_creator build/map5_5_to_map5_6
+all: build/libruleset5.a build/libruleset6.a
 
 build:
 	mkdir -p build
@@ -27,13 +27,7 @@ build/ruleset6_test: ruleset6/ruleset6_test.c ruleset6/ruleset6.c ruleset6/ecs.h
 build/ruleset5_test: ruleset5/ruleset5_test.c ruleset5/ruleset5.c ruleset5/ecs.h include/sim_event.h | build
 	$(CC) $(CFLAGS) -DRULESET5_TEST -o $@ ruleset5/ruleset5_test.c ruleset5/ruleset5.c
 
-build/map_creator: ruleset5/map_creator.c | build
-	$(CC) $(CFLAGS) -o $@ ruleset5/map_creator.c
-
-build/map5_5_to_map5_6: ruleset5/map5_5_to_map5_6.c | build
-	$(CC) $(CFLAGS) -o $@ ruleset5/map5_5_to_map5_6.c
-
-test: build/ruleset5_test build/ruleset6_test build/map_creator
+test: build/ruleset5_test build/ruleset6_test
 	./build/ruleset5_test
 	./build/ruleset6_test
 
