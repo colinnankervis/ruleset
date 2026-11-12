@@ -1,35 +1,24 @@
 # MAP6 (ruleset)
 
-Server-side ruleset contract. Companion to protocol docs/architecture/map6.md.
-Rulesets are static libraries linked into simulation and communication.
-Client and agent presentation/readout are separate.
+Server-side store. Companion to `protocol/docs/architecture/map6.md`, which owns the frame bytes. The ruleset owns what those bytes mean.
 
-## World and snapshots
+The world is a rectangle. The prepared test map is 200×200, and that is also the load cap: `PROTO_MAP6_SIDE_MAX` is 200 and `PROTO_MAP6_CELL_CAP` is 40000. `load` accepts one STR6 file. A side at or above 200, a cell count that is not width times height, a negative coordinate, a duplicate cell, or a terrain id outside water through mountain fails the load. MAP6 cells carry `x`, `y`, `terrain_id`, `flags`, and a watermark. OBJ6 entities use the OBJ5 component records. `world_gen` is constant. A cell write stores `sim_tick` in that cell's watermark.
 
-- World is 100×100.
-- Ruleset6 publishes a centered 9×9 (entity at local 4,4).
-- Snapshots carry:
-  - origin/offset (world coordinates of local 0,0)
-  - publisher tag
-  - geometry id
-  - per-cell generation watermark
-- Multi-chunk replies keep PROTO_VIEW_MORE set until the final frame.
-
-## Belief maps
-
-Not owned by the ruleset. Communication writes per-observer belief maps; the message process (later) writes team belief maps. The ruleset only supplies the authoritative world state that those belief maps sample.
+The published image is the whole world. Communication extracts the centered 9×9. The window origin is the world coordinate of local (0,0). The actor is at local (4,4). Cells stay in world coordinates. A still window sends a filtered delta. A move that changes the origin sends a snapshot.
 
 ## Persistence
 
-flush is the persistence switch (name unchanged):
+`flush` is the persistence switch:
 
-- flush=off: simulation store is read once at startup and never written. No flush threads.
-- flush=on: simulation flush thread writes the authoritative store. Belief-map flushes are communication/message responsibility.
+- `flush=off`, and a missing key, reads the store once at startup and does not write.
+- `flush=on` copies the cells and the entities on the world thread. The simulation flush thread writes the authoritative store.
 
-## Isolation
+The value `objects` is not accepted. Belief-map files are not this library. Communication, and later the message process, own those.
 
-Ruleset5 path is untouched. All window extraction, new header fields, and 100×100 assumptions live only in the ruleset6 implementation. ruleset5 still stores `family_id` on the object record and writes it 0. STR, MAP, and OBJ family fields stay until the MAP6 pass. Do not strip them in a ruleset5 edit.
+## Still in the records
+
+`family_id` remains on the identity record. Ruleset 5 writes it 0. It is not a family, and this library does not keep a family store. Do not strip the field in a Ruleset 5 edit. Do not add behavior to `ruleset5/`.
 
 ## Out of scope
 
-Message-host, team tables, desire/intent routing, designation-based expiry of remembered objects, map hierarchy.
+Message-host, team tables, desire and intent routing, designation-based expiry of remembered objects, and map hierarchy.
