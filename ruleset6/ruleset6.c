@@ -3000,9 +3000,45 @@ static void scan_pack(const struct ecs_world *w, uint32_t slot, struct scan_w *b
 	}
 }
 
-/* Game master. The cell is x, y. An empty cell and a cell off the
- * map are one line and OK. The text is ruleset6_take_scan. This
- * does not change a column.
+static const char *terrain_word(uint32_t id)
+{
+	if (id == PROTO_TERRAIN_WATER)
+		return "water";
+	if (id == PROTO_TERRAIN_COAST)
+		return "coast";
+	if (id == PROTO_TERRAIN_PLAINS)
+		return "plains";
+	if (id == PROTO_TERRAIN_FOREST)
+		return "forest";
+	if (id == PROTO_TERRAIN_MOUNTAIN)
+		return "mountain";
+	return NULL;
+}
+
+/* The second scan line. Off the map is "off map". A known terrain
+ * id is "terrain N word". Any other id is "terrain N".
+ */
+static void scan_cell_line(const struct ecs_world *w, int32_t x, int32_t y, char *dst,
+			   size_t cap)
+{
+	uint32_t terrain = 0;
+	const char *word;
+
+	if (!terrain_at(w, x, y, &terrain)) {
+		snprintf(dst, cap, "off map");
+		return;
+	}
+	word = terrain_word(terrain);
+	if (word != NULL)
+		snprintf(dst, cap, "terrain %u %s", terrain, word);
+	else
+		snprintf(dst, cap, "terrain %u", terrain);
+}
+
+/* Game master. The cell is x, y. The first line names the cell.
+ * The second line is the terrain, or off map. An empty cell has
+ * no occupant lines. The text is ruleset6_take_scan. This does
+ * not change a column.
  */
 static void scan_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 			const struct proto_action *slot)
@@ -3027,15 +3063,18 @@ static void scan_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	}
 	memset(&buf, 0, sizeof buf);
 	n = ecs_at(w, slot->x, slot->y, occ, ECS_MAX);
-	if (n == 0) {
+	if (n == 0)
 		snprintf(line, sizeof line, "scan %d %d empty", (int)slot->x, (int)slot->y);
-		scan_line(&buf, line);
+	else
+		snprintf(line, sizeof line, "scan %d %d", (int)slot->x, (int)slot->y);
+	scan_line(&buf, line);
+	scan_cell_line(w, slot->x, slot->y, line, sizeof line);
+	scan_line(&buf, line);
+	if (n == 0) {
 		scan_finish(&buf, slot);
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 		return;
 	}
-	snprintf(line, sizeof line, "scan %d %d", (int)slot->x, (int)slot->y);
-	scan_line(&buf, line);
 	for (i = 0; i < n; i++) {
 		scan_identity(w, occ[i], line, sizeof line);
 		scan_line(&buf, line);
