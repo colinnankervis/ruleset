@@ -13,7 +13,7 @@ The published image is the whole world. Communication extracts the centered 9×9
 - `flush=off`, and a missing key, reads the store once at startup and does not write.
 - `flush=on` copies the cells and the entities on the world thread. The simulation flush thread writes the authoritative store.
 
-The value `objects` is not accepted. Belief-map files are not this library. Communication, and later the message process, own those.
+The value `objects` is not accepted. Belief-map files are not this library. Communication owns those. The message process stores no map.
 
 ## Still in the records
 
