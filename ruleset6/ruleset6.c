@@ -4018,43 +4018,65 @@ static int cap_cheby(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
 	return dx > dy ? (int)dx : (int)dy;
 }
 
-/* 1 already in range. 0 one cardinal in *action. 2 no step. */
+/* 1 already in range. 0 one cardinal in *action. 2 no step.
+ * Distances run backward from the Chebyshev ring so every
+ * shortest first step is visible. The kept step is the one
+ * closest to the line from the actor to the target. Equal
+ * cross-track keeps the smaller remaining axis, then north,
+ * west, south, east. The actor cell itself stays traversable.
+ */
 static int cap_toward(struct ecs_world *w, uint32_t self, int32_t tx, int32_t ty,
 		      uint16_t *action)
 {
 	int32_t sx = w->x[self];
 	int32_t sy = w->y[self];
-	int parent[RULESET6_SIDE * RULESET6_SIDE];
+	int dist[RULESET6_SIDE * RULESET6_SIDE];
 	int queue[RULESET6_SIDE * RULESET6_SIDE];
 	int qh = 0;
 	int qt = 0;
 	int start;
-	int found = -1;
+	int best = -1;
+	int best_cross = 0;
+	int best_span = 0;
+	int32_t line_x;
+	int32_t line_y;
 	static const int dxs[4] = {0, -1, 0, 1};
 	static const int dys[4] = {1, 0, -1, 0};
 	static const uint16_t acts[4] = {
 		(uint16_t)PROTO_ACTION_W, (uint16_t)PROTO_ACTION_A,
 		(uint16_t)PROTO_ACTION_S, (uint16_t)PROTO_ACTION_D
 	};
+	int32_t y;
+	int32_t x;
 
 	if (cap_cheby(sx, sy, tx, ty) <= 1)
 		return 1;
 	if (sx < 0 || sy < 0 || sx >= RULESET6_SIDE || sy >= RULESET6_SIDE)
 		return 2;
-	start = (int)sy * RULESET6_SIDE + (int)sx;
-	memset(parent, 0xff, sizeof parent);
-	parent[start] = start;
-	queue[qt++] = start;
+	memset(dist, 0xff, sizeof dist);
+	for (y = ty - 1; y <= ty + 1; y++) {
+		for (x = tx - 1; x <= tx + 1; x++) {
+			int ni;
+			uint16_t code;
+			uint32_t detail;
+
+			if (x < 0 || y < 0 || x >= RULESET6_SIDE || y >= RULESET6_SIDE)
+				continue;
+			if (!cell_enterable(w, self, x, y, &code, &detail))
+				continue;
+			ni = (int)y * RULESET6_SIDE + (int)x;
+			if (dist[ni] != -1)
+				continue;
+			dist[ni] = 0;
+			queue[qt++] = ni;
+		}
+	}
 	while (qh < qt) {
 		int cur = queue[qh++];
 		int cx = cur % RULESET6_SIDE;
 		int cy = cur / RULESET6_SIDE;
 		int d;
 
-		if (cur != start && cap_cheby(cx, cy, tx, ty) <= 1) {
-			found = cur;
-			break;
-		}
 		for (d = 0; d < 4; d++) {
 			int nx = cx + dxs[d];
 			int ny = cy + dys[d];
@@ -4065,41 +4087,47 @@ static int cap_toward(struct ecs_world *w, uint32_t self, int32_t tx, int32_t ty
 			if (nx < 0 || ny < 0 || nx >= RULESET6_SIDE || ny >= RULESET6_SIDE)
 				continue;
 			ni = ny * RULESET6_SIDE + nx;
-			if (parent[ni] != -1)
+			if (dist[ni] != -1)
 				continue;
-			if (!cell_enterable(w, self, nx, ny, &code, &detail))
+			if ((nx != (int)sx || ny != (int)sy) &&
+			    !cell_enterable(w, self, nx, ny, &code, &detail))
 				continue;
-			parent[ni] = cur;
+			dist[ni] = dist[cur] + 1;
 			queue[qt++] = ni;
 		}
 	}
-	if (found < 0)
+	start = (int)sy * RULESET6_SIDE + (int)sx;
+	if (dist[start] < 0)
 		return 2;
-	{
-		int cur = found;
-		int prev = parent[cur];
-		int guard = 0;
+	line_x = tx - sx;
+	line_y = ty - sy;
+	for (x = 0; x < 4; x++) {
+		int nx = (int)sx + dxs[x];
+		int ny = (int)sy + dys[x];
+		int ni;
+		int cross;
+		int span;
 
-		while (prev != start && guard++ < RULESET6_SIDE * RULESET6_SIDE) {
-			cur = prev;
-			prev = parent[cur];
-		}
-		if (prev != start)
-			return 2;
-		{
-			int dx = (cur % RULESET6_SIDE) - (int)sx;
-			int dy = (cur / RULESET6_SIDE) - (int)sy;
-			int d;
-
-			for (d = 0; d < 4; d++) {
-				if (dxs[d] == dx && dys[d] == dy) {
-					*action = acts[d];
-					return 0;
-				}
-			}
+		if (nx < 0 || ny < 0 || nx >= RULESET6_SIDE || ny >= RULESET6_SIDE)
+			continue;
+		ni = ny * RULESET6_SIDE + nx;
+		if (dist[ni] < 0 || dist[ni] != dist[start] - 1)
+			continue;
+		cross = (int)line_x * dys[x] - (int)line_y * dxs[x];
+		if (cross < 0)
+			cross = -cross;
+		span = dxs[x] != 0 ? (line_x < 0 ? -(int)line_x : (int)line_x)
+				    : (line_y < 0 ? -(int)line_y : (int)line_y);
+		if (best < 0 || cross < best_cross || (cross == best_cross && span < best_span)) {
+			best = (int)x;
+			best_cross = cross;
+			best_span = span;
 		}
 	}
-	return 2;
+	if (best < 0)
+		return 2;
+	*action = acts[best];
+	return 0;
 }
 
 static void cap_note(struct proto_action *act, const struct proto_action *slot,
@@ -5065,6 +5093,58 @@ int ruleset6_test_set_terrain(int32_t x, int32_t y, uint32_t terrain)
 	cell->watermark = rs6->sim_tick;
 	store_touch();
 	afford_touch();
+	return 0;
+}
+
+int ruleset6_test_toward(uint64_t self_id, int32_t tx, int32_t ty, uint16_t *action)
+{
+	uint32_t slot;
+	uint16_t step = 0;
+	int reach;
+
+	if (rs6 == NULL || action == NULL)
+		return -1;
+	slot = ecs_find(rs6, self_id);
+	if (slot == ECS_NONE || (rs6->mask[slot] & ECS_POS) == 0)
+		return -1;
+	reach = cap_toward(rs6, slot, tx, ty, &step);
+	if (reach == 0)
+		*action = step;
+	return reach;
+}
+
+int ruleset6_test_shift(uint64_t self_id, uint16_t action)
+{
+	uint32_t slot;
+	int32_t x;
+	int32_t y;
+
+	if (rs6 == NULL)
+		return -1;
+	if (action != (uint16_t)PROTO_ACTION_W && action != (uint16_t)PROTO_ACTION_A &&
+	    action != (uint16_t)PROTO_ACTION_S && action != (uint16_t)PROTO_ACTION_D)
+		return -1;
+	slot = ecs_find(rs6, self_id);
+	if (slot == ECS_NONE || (rs6->mask[slot] & ECS_POS) == 0)
+		return -1;
+	x = rs6->x[slot];
+	y = rs6->y[slot];
+	step_dest(action, &x, &y);
+	place(rs6, slot, x, y);
+	return 0;
+}
+
+int ruleset6_test_at(uint64_t self_id, int32_t *x, int32_t *y)
+{
+	uint32_t slot;
+
+	if (rs6 == NULL || x == NULL || y == NULL)
+		return -1;
+	slot = ecs_find(rs6, self_id);
+	if (slot == ECS_NONE || (rs6->mask[slot] & ECS_POS) == 0)
+		return -1;
+	*x = rs6->x[slot];
+	*y = rs6->y[slot];
 	return 0;
 }
 #endif
