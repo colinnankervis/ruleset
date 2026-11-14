@@ -6,6 +6,11 @@
 #include <string.h>
 
 int ruleset6_test_set_terrain(int32_t x, int32_t y, uint32_t terrain);
+int ruleset6_test_place(uint32_t kind, const char *name, uint16_t name_len, int32_t x, int32_t y,
+			int32_t qty, int32_t cap, uint64_t *out_id);
+int ruleset6_test_toward(uint64_t self_id, int32_t tx, int32_t ty, uint16_t *action);
+int ruleset6_test_shift(uint64_t self_id, uint16_t action);
+int ruleset6_test_at(uint64_t self_id, int32_t *x, int32_t *y);
 
 static int fails;
 
@@ -15,6 +20,107 @@ static void expect(int cond, const char *what)
 		return;
 	fprintf(stderr, "fail: %s\n", what);
 	fails++;
+}
+
+static void paint(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t terrain)
+{
+	int32_t x;
+	int32_t y;
+
+	for (y = y0; y <= y1; y++) {
+		for (x = x0; x <= x1; x++)
+			expect(ruleset6_test_set_terrain(x, y, terrain) == 0, "paint");
+	}
+}
+
+/* Column x = 12 is water through y = 12, so the south side of the
+ * wall is closed. The shortest slope is then the eight-step north
+ * detour. Three water cells alone would leave y = 9 open.
+ */
+static void walk_steps(uint64_t self, int32_t tx, int32_t ty, const uint16_t *steps, int n,
+		       int32_t end_x, int32_t end_y, int32_t forbid_x, int32_t forbid_y)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		uint16_t action = 0;
+		int32_t x = -1;
+		int32_t y = -1;
+		char what[64];
+
+		snprintf(what, sizeof what, "toward %d", i);
+		expect(ruleset6_test_toward(self, tx, ty, &action) == 0, what);
+		snprintf(what, sizeof what, "step %d got %u", i, action);
+		expect(action == steps[i], what);
+		expect(ruleset6_test_shift(self, action) == 0, "shift");
+		expect(ruleset6_test_at(self, &x, &y) == 0, "at");
+		expect(!(x == forbid_x && y == forbid_y), "entered wall");
+		expect(!(x == tx && y == ty), "stepped on target");
+	}
+	{
+		int32_t x = -1;
+		int32_t y = -1;
+		uint16_t action = 99;
+
+		expect(ruleset6_test_at(self, &x, &y) == 0, "end at");
+		expect(x == end_x && y == end_y, "end cell");
+		expect(ruleset6_test_toward(self, tx, ty, &action) == 1, "arrived");
+		expect(ruleset6_test_at(self, &x, &y) == 0 && x == end_x && y == end_y, "stayed");
+	}
+}
+
+static void test_slope(void)
+{
+	uint64_t unit = 0;
+	uint64_t deer = 0;
+	uint64_t boxed = 0;
+	uint64_t far = 0;
+	uint64_t beside = 0;
+	uint64_t neighbor = 0;
+	uint16_t action = 0;
+	int32_t y;
+	static const uint16_t slope[] = {
+		(uint16_t)PROTO_ACTION_D, (uint16_t)PROTO_ACTION_D, (uint16_t)PROTO_ACTION_W,
+		(uint16_t)PROTO_ACTION_D, (uint16_t)PROTO_ACTION_W, (uint16_t)PROTO_ACTION_D
+	};
+	static const uint16_t detour[] = {
+		(uint16_t)PROTO_ACTION_D, (uint16_t)PROTO_ACTION_W, (uint16_t)PROTO_ACTION_W,
+		(uint16_t)PROTO_ACTION_W, (uint16_t)PROTO_ACTION_D, (uint16_t)PROTO_ACTION_D,
+		(uint16_t)PROTO_ACTION_S, (uint16_t)PROTO_ACTION_S
+	};
+
+	paint(18, 18, 28, 26, PROTO_TERRAIN_PLAINS);
+	expect(ruleset6_test_place(RULESET6_KIND_UNIT, NULL, 0, 20, 20, 0, 0, &unit) == 0,
+	       "place slope unit");
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 25, 23, 1, 1, &deer) == 0,
+	       "place slope deer");
+	walk_steps(unit, 25, 23, slope, 6, 24, 22, -1, -1);
+
+	paint(8, 8, 16, 15, PROTO_TERRAIN_PLAINS);
+	for (y = 0; y <= 12; y++)
+		expect(ruleset6_test_set_terrain(12, y, PROTO_TERRAIN_WATER) == 0, "wall");
+	expect(ruleset6_test_place(RULESET6_KIND_UNIT, NULL, 0, 10, 10, 0, 0, &unit) == 0,
+	       "place detour unit");
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 14, 10, 1, 1, &deer) == 0,
+	       "place detour deer");
+	walk_steps(unit, 14, 10, detour, 8, 13, 11, 12, 10);
+
+	expect(ruleset6_test_set_terrain(30, 30, PROTO_TERRAIN_PLAINS) == 0, "cage floor");
+	expect(ruleset6_test_set_terrain(30, 31, PROTO_TERRAIN_WATER) == 0, "cage n");
+	expect(ruleset6_test_set_terrain(29, 30, PROTO_TERRAIN_WATER) == 0, "cage w");
+	expect(ruleset6_test_set_terrain(30, 29, PROTO_TERRAIN_WATER) == 0, "cage s");
+	expect(ruleset6_test_set_terrain(31, 30, PROTO_TERRAIN_WATER) == 0, "cage e");
+	expect(ruleset6_test_place(RULESET6_KIND_UNIT, NULL, 0, 30, 30, 0, 0, &boxed) == 0,
+	       "place boxed");
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 34, 34, 1, 1, &far) == 0,
+	       "place far");
+	expect(ruleset6_test_toward(boxed, 34, 34, &action) == 2, "no route");
+
+	expect(ruleset6_test_place(RULESET6_KIND_UNIT, NULL, 0, 40, 40, 0, 0, &beside) == 0,
+	       "place beside");
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 41, 40, 1, 1, &neighbor) == 0,
+	       "place neighbor");
+	expect(ruleset6_test_toward(beside, 41, 40, &action) == 1, "already beside");
 }
 
 int main(void)
@@ -72,6 +178,8 @@ int main(void)
 	mapcells = (const struct proto_map6_cell *)(chunk + 1);
 	expect(chunk->world_gen == 1u, "world_gen holds");
 	expect(mapcells[0].terrain_id == 3u && mapcells[0].watermark == 1u, "stamped");
+
+	test_slope();
 
 	rs->set_persist(1);
 	expect(rs->save(image, &saved, &saved_n) == 0 && saved != NULL, "save");
