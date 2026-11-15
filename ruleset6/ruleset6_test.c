@@ -6,6 +6,11 @@
 #include <string.h>
 
 int ruleset6_test_set_terrain(int32_t x, int32_t y, uint32_t terrain);
+int ruleset6_test_owner(uint64_t object_id, uint64_t *out);
+int ruleset6_test_result_n(uint32_t *out);
+int ruleset6_test_world(uint64_t *out);
+int ruleset6_test_stock(uint64_t object_id, int count);
+int ruleset6_test_unit(int32_t x, int32_t y, uint32_t caste, uint64_t *out_id);
 int ruleset6_test_place(uint32_t kind, const char *name, uint16_t name_len, int32_t x, int32_t y,
 			int32_t qty, int32_t cap, uint64_t *out_id);
 int ruleset6_test_toward(uint64_t self_id, int32_t tx, int32_t ty, uint16_t *action);
@@ -123,6 +128,113 @@ static void test_slope(void)
 	expect(ruleset6_test_toward(beside, 41, 40, &action) == 1, "already beside");
 }
 
+static const struct proto_map_object *map6_object(const struct proto_map6_chunk *chunk,
+						 uint64_t object_id)
+{
+	const struct proto_map6_cell *cells;
+	const struct proto_map_object *objects;
+	uint32_t i;
+
+	if (chunk == NULL)
+		return NULL;
+	cells = (const struct proto_map6_cell *)(chunk + 1);
+	objects = (const struct proto_map_object *)(cells + chunk->cell_count);
+	for (i = 0; i < chunk->object_count && i < PROTO_MAP5_OBJECT_CAP; i++) {
+		if (objects[i].object_id == object_id)
+			return &objects[i];
+	}
+	return NULL;
+}
+
+static const struct proto_map5_tail *map6_tail(const struct proto_map6_chunk *chunk)
+{
+	const unsigned char *base = (const unsigned char *)chunk;
+	size_t off;
+
+	off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
+	      (size_t)PROTO_MAP5_OBJECT_CAP * sizeof(struct proto_map_object);
+	return (const struct proto_map5_tail *)(base + off);
+}
+
+static void post_claim(const struct sim_ruleset *rs, void *image, uint32_t caste,
+		       uint32_t account)
+{
+	struct proto_action slot;
+
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = account;
+	slot.action_id = (uint16_t)PROTO_ACTION_CLAIM;
+	slot.target_id = caste;
+	slot.reserved1 = account;
+	rs->apply(image, &slot);
+}
+
+/* A hall with room publishes the bit. A full quantity, eight items,
+ * and a deer do not. Claim restamps that caste and publishes nothing.
+ */
+static void test_room(const struct sim_ruleset *rs, void *image)
+{
+	struct proto_map6_chunk *chunk = image;
+	struct proto_action tick;
+	const struct proto_map_object *obj;
+	uint64_t open_id = 0;
+	uint64_t full_id = 0;
+	uint64_t packed_id = 0;
+	uint64_t deer_id = 0;
+	uint64_t mine = 0;
+	uint64_t other = 0;
+	uint64_t owner = 0;
+	uint64_t world = 0;
+	uint64_t world_after = 0;
+	uint32_t results = 1;
+	uint32_t account = (uint32_t)(PROTO_AGENT_ACTOR_BASE + 1ull);
+	uint32_t account2 = (uint32_t)(PROTO_AGENT_ACTOR_BASE + 2ull);
+
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, NULL, 0, 50, 50, 0, 100, &open_id) == 0,
+	       "place open hall");
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, NULL, 0, 52, 50, 4, 4, &full_id) == 0,
+	       "place full hall");
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, NULL, 0, 54, 50, 0, 100, &packed_id) == 0,
+	       "place packed hall");
+	expect(ruleset6_test_stock(packed_id, 8) == 0, "stock eight");
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 56, 50, 1, 1, &deer_id) == 0,
+	       "place room deer");
+	expect(ruleset6_test_unit(58, 50, 3, &mine) == 0, "place caste unit");
+	expect(ruleset6_test_unit(60, 50, 4, &other) == 0, "place other caste");
+
+	memset(&tick, 0, sizeof tick);
+	rs->apply(image, &tick);
+	chunk = image;
+	obj = map6_object(chunk, open_id);
+	expect(obj != NULL && obj->flags == (uint32_t)PROTO_OBJECT_TAKES_ONE, "open hall bit");
+	obj = map6_object(chunk, full_id);
+	expect(obj != NULL && obj->flags == 0, "full hall bit");
+	obj = map6_object(chunk, packed_id);
+	expect(obj != NULL && obj->flags == 0, "packed hall bit");
+	obj = map6_object(chunk, deer_id);
+	expect(obj != NULL && obj->flags == 0, "deer flags");
+	obj = map6_object(chunk, mine);
+	expect(obj != NULL && obj->flags == 0, "unit flags");
+
+	expect(ruleset6_test_world(&world) == 0, "world before");
+	expect(ruleset6_test_result_n(&results) == 0 && results == 0, "no result before claim");
+	post_claim(rs, image, 3, account);
+	expect(ruleset6_test_owner(mine, &owner) == 0 && owner == account, "caste owner");
+	expect(ruleset6_test_owner(other, &owner) == 0 && owner == 0, "other caste");
+	expect(ruleset6_test_owner(deer_id, &owner) == 0 && owner == 0, "deer owner");
+	expect(ruleset6_test_owner(open_id, &owner) == 0 && owner == 0, "hall owner");
+	expect(ruleset6_test_result_n(&results) == 0 && results == 0, "claim adds no result");
+	expect(ruleset6_test_world(&world_after) == 0 && world_after == world, "claim holds world");
+	post_claim(rs, image, 3, account2);
+	expect(ruleset6_test_owner(mine, &owner) == 0 && owner == account2, "owner restamp");
+	expect(ruleset6_test_owner(other, &owner) == 0 && owner == 0, "other caste holds");
+	expect(ruleset6_test_result_n(&results) == 0 && results == 0, "restamp adds no result");
+	expect(ruleset6_test_world(&world_after) == 0 && world_after == world, "restamp holds world");
+	rs->apply(image, &tick);
+	chunk = image;
+	expect(map6_tail(chunk)->result_count == 0, "claim publishes nothing");
+}
+
 int main(void)
 {
 	const char *path = "/home/gamed/testgame7/sim/testgame7_200x200.str";
@@ -180,6 +292,7 @@ int main(void)
 	expect(mapcells[0].terrain_id == 3u && mapcells[0].watermark == 1u, "stamped");
 
 	test_slope();
+	test_room(rs, image);
 
 	rs->set_persist(1);
 	expect(rs->save(image, &saved, &saved_n) == 0 && saved != NULL, "save");

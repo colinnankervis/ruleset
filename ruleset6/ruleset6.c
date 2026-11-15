@@ -1886,6 +1886,23 @@ static void fill_pack(const struct ecs_world *w, struct proto_map5_cargo_pack *p
 	}
 }
 
+/* Deposit's rule for one more quantity-1 item. A hall with no
+ * capacity, a full quantity, or eight carried ids leaves the bit clear.
+ */
+static int hall_takes_one(const struct ecs_world *w, uint32_t slot)
+{
+	int32_t have;
+
+	if ((w->mask[slot] & ECS_KIND) == 0 || w->kind[slot] != RULESET6_KIND_HALL)
+		return 0;
+	if ((w->mask[slot] & ECS_CAP) == 0)
+		return 0;
+	have = (w->mask[slot] & ECS_QTY) ? w->qty[slot] : 0;
+	if (have + 1 > w->capv[slot] || w->inv_n[slot] >= ECS_INV_CAP)
+		return 0;
+	return 1;
+}
+
 static void project(struct ecs_world *w, struct proto_map6_chunk *chunk)
 {
 	struct proto_map6_cell *cells;
@@ -1933,6 +1950,8 @@ static void project(struct ecs_world *w, struct proto_map6_chunk *chunk)
 		obj->x = w->x[slot];
 		obj->y = w->y[slot];
 		obj->designation_id = (w->mask[slot] & ECS_KIND) ? w->kind[slot] : 0;
+		if (hall_takes_one(w, slot))
+			obj->flags |= (uint32_t)PROTO_OBJECT_TAKES_ONE;
 		pub->object_id = obj->object_id;
 		pub->x = obj->x;
 		pub->y = obj->y;
@@ -4252,6 +4271,29 @@ void ruleset6_apply_capability(void *state, const struct proto_action *slot,
 		deposit_action(rs6, chunk, &act);
 }
 
+/* Communication posts this when the caste socket registers.
+ * No result, no version bump, no store write.
+ */
+static void claim_action(struct ecs_world *w, const struct proto_action *slot)
+{
+	uint64_t owner;
+	uint32_t caste;
+	uint32_t i;
+
+	owner = slot->reserved1;
+	caste = (uint32_t)slot->target_id;
+	if (caste == 0 || slot->target_id > 2147483647ull ||
+	    owner < PROTO_AGENT_ACTOR_BASE || owner >= PROTO_PLAYER_OBJECT_BASE)
+		return;
+	for (i = 0; i < w->n; i++) {
+		uint32_t body = w->dense[i];
+
+		if (!unit_body(w, body) || w->caste_id[body] != caste)
+			continue;
+		w->owner_account[body] = owner;
+	}
+}
+
 static void ruleset6_apply(void *state, const struct proto_action *slot)
 {
 	struct proto_map6_chunk *chunk = state;
@@ -4290,6 +4332,7 @@ static void ruleset6_apply(void *state, const struct proto_action *slot)
 	    slot->action_id != (uint16_t)PROTO_ACTION_TRACE_MODE &&
 	    slot->action_id != (uint16_t)PROTO_ACTION_TRACE_TARGET &&
 	    slot->action_id != (uint16_t)PROTO_ACTION_SPAWNUNIT &&
+	    slot->action_id != (uint16_t)PROTO_ACTION_CLAIM &&
 	    !gm_edit(slot->action_id)) {
 		finish_action(rs6, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
 		return;
@@ -4319,6 +4362,8 @@ static void ruleset6_apply(void *state, const struct proto_action *slot)
 		create_action(rs6, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_SPAWNUNIT)
 		spawnunit_action(rs6, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_CLAIM)
+		claim_action(rs6, slot);
 	else if (slot->action_id == PROTO_ACTION_MODIFY_TERRAIN)
 		terrain_action(rs6, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_PICKUP)
@@ -5014,6 +5059,87 @@ int ruleset6_test_give(uint64_t account, uint32_t kind, const char *name, uint16
 	}
 	store_touch();
 	afford_touch();
+	*out_id = id;
+	return 0;
+}
+
+int ruleset6_test_owner(uint64_t object_id, uint64_t *out)
+{
+	uint32_t slot;
+
+	if (rs6 == NULL || out == NULL)
+		return -1;
+	slot = ecs_find(rs6, object_id);
+	if (slot == ECS_NONE)
+		return -1;
+	*out = rs6->owner_account[slot];
+	return 0;
+}
+
+int ruleset6_test_result_n(uint32_t *out)
+{
+	if (rs6 == NULL || out == NULL)
+		return -1;
+	*out = rs6->result_n;
+	return 0;
+}
+
+int ruleset6_test_world(uint64_t *out)
+{
+	if (rs6 == NULL || out == NULL)
+		return -1;
+	*out = rs6->world_version;
+	return 0;
+}
+
+int ruleset6_test_stock(uint64_t object_id, int count)
+{
+	int i;
+
+	if (rs6 == NULL || count < 0)
+		return -1;
+	for (i = 0; i < count; i++) {
+		uint32_t who;
+		uint32_t item;
+		uint64_t id;
+
+		who = ecs_find(rs6, object_id);
+		if (who == ECS_NONE || rs6->inv_n[who] >= ECS_INV_CAP)
+			return -1;
+		id = rs6->next_id;
+		item = ecs_spawn(rs6, id);
+		if (item == ECS_NONE)
+			return -1;
+		rs6->next_id++;
+		ecs_set_kind(rs6, item, RULESET6_KIND_MEAT);
+		ecs_set_qty(rs6, item, 1);
+		ecs_clear_pos(rs6, item);
+		if (ecs_inv_add(rs6, who, id) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+int ruleset6_test_unit(int32_t x, int32_t y, uint32_t caste, uint64_t *out_id)
+{
+	uint32_t slot;
+	uint64_t id;
+
+	if (rs6 == NULL || out_id == NULL || caste == 0)
+		return -1;
+	id = rs6->next_id;
+	slot = ecs_spawn(rs6, id);
+	if (slot == ECS_NONE)
+		return -1;
+	rs6->next_id++;
+	place(rs6, slot, x, y);
+	ecs_set_kind(rs6, slot, RULESET6_KIND_UNIT);
+	rs6->caste_id[slot] = caste;
+	rs6->ident_kind[slot] = (uint8_t)PROTO_IDENTITY_AGENT;
+	rs6->ident_actor[slot] = PROTO_UNIT_ACTOR_BASE + id;
+	rs6->health[slot] = 100;
+	rs6->owner_account[slot] = 0;
+	rs6->mask[slot] |= ECS_VITALS | ECS_IDENTITY;
 	*out_id = id;
 	return 0;
 }
