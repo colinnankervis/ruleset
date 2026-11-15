@@ -1442,6 +1442,11 @@ int ruleset5_test_give(uint64_t account, uint32_t kind, const char *name, uint16
 		       int32_t qty, uint64_t *out_id);
 int ruleset5_test_place(uint32_t kind, const char *name, uint16_t name_len, int32_t x, int32_t y,
 			int32_t qty, int32_t cap, uint64_t *out_id);
+int ruleset5_test_owner(uint64_t object_id, uint64_t *out);
+int ruleset5_test_result_n(uint32_t *out);
+int ruleset5_test_world(uint64_t *out);
+int ruleset5_test_stock(uint64_t object_id, int count);
+int ruleset5_test_unit(int32_t x, int32_t y, uint32_t caste, uint64_t *out_id);
 int ruleset5_test_churn_ids(void);
 int ruleset5_test_set_actor_limit(uint32_t limit);
 
@@ -5264,6 +5269,95 @@ done:
 	rmdir(dir);
 }
 
+static void post_claim(const struct sim_ruleset *rs, void *image, uint32_t caste,
+		       uint32_t account)
+{
+	struct proto_action slot;
+
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = account;
+	slot.action_id = (uint16_t)PROTO_ACTION_CLAIM;
+	slot.target_id = caste;
+	slot.reserved1 = account;
+	rs->apply(image, &slot);
+}
+
+/* A hall with room publishes the bit. A full quantity, eight items,
+ * and the stored deer do not. Claim restamps that caste and publishes
+ * nothing.
+ */
+static void check_hall_bit(const struct sim_ruleset *rs)
+{
+	unsigned char *store = NULL;
+	size_t store_n = 0;
+	struct timespec store_mt;
+	void *image = NULL;
+	const struct proto_map_chunk *chunk;
+	const struct proto_map_object *obj;
+	uint64_t open_id = 0;
+	uint64_t full_id = 0;
+	uint64_t packed_id = 0;
+	uint64_t mine = 0;
+	uint64_t other = 0;
+	uint64_t owner = 0;
+	uint64_t world = 0;
+	uint64_t world_after = 0;
+	uint32_t results = 1;
+	uint32_t account = (uint32_t)(PROTO_AGENT_ACTOR_BASE + 1ull);
+	uint32_t account2 = (uint32_t)(PROTO_AGENT_ACTOR_BASE + 2ull);
+
+	rs->set_persist(0);
+	if (load_live(rs, &store, &store_n, &store_mt, &image) != 0)
+		goto done;
+	chunk = image;
+	ticks = 0;
+	base_gen = chunk->generation;
+	expect(ruleset5_test_place(RULESET5_KIND_HALL, NULL, 0, 0, 1, 0, 100, &open_id) == 0,
+	       "place open hall");
+	expect(ruleset5_test_place(RULESET5_KIND_HALL, NULL, 0, 0, 2, 4, 4, &full_id) == 0,
+	       "place full hall");
+	expect(ruleset5_test_place(RULESET5_KIND_HALL, NULL, 0, 0, 3, 0, 100, &packed_id) == 0,
+	       "place packed hall");
+	expect(ruleset5_test_stock(packed_id, 8) == 0, "stock eight");
+	expect(ruleset5_test_unit(0, 4, 3, &mine) == 0, "place caste unit");
+	expect(ruleset5_test_unit(0, 5, 4, &other) == 0, "place other caste");
+	close_tick(rs, image);
+	chunk = image;
+	obj = wire_object(chunk, open_id);
+	expect(obj != NULL && obj->flags == (uint32_t)PROTO_OBJECT_TAKES_ONE, "open hall bit");
+	obj = wire_object(chunk, full_id);
+	expect(obj != NULL && obj->flags == 0, "full hall bit");
+	obj = wire_object(chunk, packed_id);
+	expect(obj != NULL && obj->flags == 0, "packed hall bit");
+	obj = wire_object(chunk, 1);
+	expect(obj != NULL && obj->designation_id == RULESET5_KIND_DEER && obj->flags == 0,
+	       "deer flags");
+	obj = wire_object(chunk, mine);
+	expect(obj != NULL && obj->flags == 0, "unit flags");
+	expect(ruleset5_test_world(&world) == 0, "world before");
+	expect(ruleset5_test_result_n(&results) == 0 && results == 0, "no result before claim");
+	post_claim(rs, image, 3, account);
+	expect(ruleset5_test_owner(mine, &owner) == 0 && owner == account, "caste owner");
+	expect(ruleset5_test_owner(other, &owner) == 0 && owner == 0, "other caste");
+	expect(ruleset5_test_owner(1, &owner) == 0 && owner == 0, "deer owner");
+	expect(ruleset5_test_owner(open_id, &owner) == 0 && owner == 0, "hall owner");
+	expect(ruleset5_test_result_n(&results) == 0 && results == 0, "claim adds no result");
+	expect(ruleset5_test_world(&world_after) == 0 && world_after == world, "claim holds world");
+	post_claim(rs, image, 3, account2);
+	expect(ruleset5_test_owner(mine, &owner) == 0 && owner == account2, "owner restamp");
+	expect(ruleset5_test_owner(other, &owner) == 0 && owner == 0, "other caste holds");
+	expect(ruleset5_test_result_n(&results) == 0 && results == 0, "restamp adds no result");
+	expect(ruleset5_test_world(&world_after) == 0 && world_after == world, "restamp holds world");
+	close_tick(rs, image);
+	chunk = image;
+	expect(tail_of(chunk)->result_count == 0, "claim publishes nothing");
+	expect(same_bytes(STORE_PATH, store, store_n, store_mt), "hall bit leaves the store");
+done:
+	rs->set_persist(0);
+	free(store);
+	free(image);
+}
+
 int main(void)
 {
 	const struct sim_ruleset *rs = sim_ruleset5_export();
@@ -5296,6 +5390,7 @@ int main(void)
 	check_scan(rs);
 	check_unit_pack(rs);
 	check_actor_views(rs);
+	check_hall_bit(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d checks failed\n", fails);
 		return 1;
