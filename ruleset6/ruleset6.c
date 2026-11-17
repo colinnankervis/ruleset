@@ -46,6 +46,7 @@ static uint32_t actor_body(const struct ecs_world *w, uint64_t actor);
 static int paused;
 static int tick_blocked;
 static int tick_latched;
+static uint64_t tick_world;
 static uint32_t afford_actor_limit = PROTO_MAP5_AFFORD_ACTORS;
 static struct proto_enter enter_annex;
 static int enter_annex_set;
@@ -4220,6 +4221,7 @@ void ruleset6_apply_capability(void *state, const struct proto_action *slot,
 	if (!tick_latched) {
 		tick_blocked = paused;
 		tick_latched = 1;
+		tick_world = rs6->world_version;
 	}
 	memset(&form, 0, sizeof form);
 	if (!proto_capability_bytes_ok(bytes, nbytes) || cap_parse(bytes, nbytes, &form) != 0 ||
@@ -4235,9 +4237,13 @@ void ruleset6_apply_capability(void *state, const struct proto_action *slot,
 		cap_reject_form(rs6, slot, (uint16_t)PROTO_VIEW_REJECT_EXPIRED, &form);
 		return;
 	}
-	/* The body's own counter. world_version is the world counter. */
+	/* world_version is the counter latched at tick open. A harvest
+	 * or deposit later in this tick bumps the live counter and
+	 * still leaves this packet current. agent_version is the
+	 * body's own live counter.
+	 */
 	who = actor_body(rs6, slot->actor_id);
-	if (form.world_version < rs6->world_version ||
+	if (form.world_version < tick_world ||
 	    (who != ECS_NONE && form.agent_version < rs6->agent_version[who])) {
 		cap_reject_form(rs6, slot, (uint16_t)PROTO_VIEW_REJECT_STALE, &form);
 		return;
@@ -4317,6 +4323,7 @@ static void ruleset6_apply(void *state, const struct proto_action *slot)
 	if (!tick_latched) {
 		tick_blocked = paused;
 		tick_latched = 1;
+		tick_world = rs6->world_version;
 	}
 	/* The rest of this tick stays closed after pause or while the
 	 * tick opened paused. Unpause clears the flag for the next
@@ -5272,6 +5279,68 @@ int ruleset6_test_at(uint64_t self_id, int32_t *x, int32_t *y)
 	*x = rs6->x[slot];
 	*y = rs6->y[slot];
 	return 0;
+}
+
+int ruleset6_test_clock(uint64_t *tick, uint64_t *world)
+{
+	if (rs6 == NULL || tick == NULL || world == NULL)
+		return -1;
+	*tick = rs6->sim_tick;
+	*world = rs6->world_version;
+	return 0;
+}
+
+int ruleset6_test_agent_version(uint64_t object_id, uint64_t *out)
+{
+	uint32_t slot;
+
+	if (rs6 == NULL || out == NULL)
+		return -1;
+	slot = ecs_find(rs6, object_id);
+	if (slot == ECS_NONE)
+		return -1;
+	*out = rs6->agent_version[slot];
+	return 0;
+}
+
+int ruleset6_test_qty(uint64_t object_id, int32_t *out)
+{
+	uint32_t slot;
+
+	if (rs6 == NULL || out == NULL)
+		return -1;
+	slot = ecs_find(rs6, object_id);
+	if (slot == ECS_NONE || (rs6->mask[slot] & ECS_QTY) == 0)
+		return -1;
+	*out = rs6->qty[slot];
+	return 0;
+}
+
+int ruleset6_test_capability(void *image, uint64_t actor, const char *text, uint16_t *code,
+			     uint32_t *flag)
+{
+	struct proto_action slot;
+	uint32_t before;
+	uint32_t i;
+
+	if (rs6 == NULL || image == NULL || text == NULL || code == NULL || flag == NULL)
+		return -1;
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = actor;
+	slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+	slot.seq = 1;
+	before = rs6->result_n;
+	ruleset6_apply_capability(image, &slot, (const uint8_t *)text, (uint32_t)strlen(text));
+	for (i = rs6->result_n; i > before; i--) {
+		struct proto_map5_result *row = &rs6->results[i - 1u];
+
+		if (row->actor_id != actor)
+			continue;
+		*code = row->result_code;
+		*flag = row->reserved1;
+		return 0;
+	}
+	return -1;
 }
 #endif
 
