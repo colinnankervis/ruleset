@@ -24,6 +24,8 @@ Pickup and drop use the same range. Pickup takes a positioned item that is not a
 
 A unit may W, A, S, D, harvest, deposit, pickup, and drop. It is not a game master. `spawnunit` is the game-master action that creates one. `bump_agent` advances that body's `agent_version` on a change to its position, pack, or vitals. `bump_world` advances `world_version` on a change other observers can see. Neither counter is `generation` or `sim_tick`.
 
+A capability's `world_version` is compared with the counter latched when the tick opened. An earlier harvest or deposit in that tick still bumps the live counter and still applies. It does not stale the rest of the tick. A `world_version` behind the latch is stale. `agent_version` remains that body's live counter.
+
 `move-to` is one cardinal step on the full grid. The search is 4-connected and every enterable step costs one. Water, mountain, and another body stay blocked. Already within Chebyshev 1 returns success and does not move and does not bump a version. No step returns not afforded. Among the steps that remain on a shortest path, the step closest to the straight line from the unit to the target is kept. Equal distance to that line keeps the step on the smaller remaining axis, then north, west, south, east. The worker's own 9×9 search is not this walk. It uses the same tie-break.
 
 ## Other actions

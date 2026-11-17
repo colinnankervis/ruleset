@@ -16,6 +16,11 @@ int ruleset6_test_place(uint32_t kind, const char *name, uint16_t name_len, int3
 int ruleset6_test_toward(uint64_t self_id, int32_t tx, int32_t ty, uint16_t *action);
 int ruleset6_test_shift(uint64_t self_id, uint16_t action);
 int ruleset6_test_at(uint64_t self_id, int32_t *x, int32_t *y);
+int ruleset6_test_clock(uint64_t *tick, uint64_t *world);
+int ruleset6_test_agent_version(uint64_t object_id, uint64_t *out);
+int ruleset6_test_qty(uint64_t object_id, int32_t *out);
+int ruleset6_test_capability(void *image, uint64_t actor, const char *text, uint16_t *code,
+			     uint32_t *flag);
 
 static int fails;
 
@@ -235,6 +240,121 @@ static void test_room(const struct sim_ruleset *rs, void *image)
 	expect(map6_tail(chunk)->result_count == 0, "claim publishes nothing");
 }
 
+static int cap_text(char *dst, size_t cap, uint64_t tick, uint64_t world, uint64_t agent,
+		    uint64_t actor, const char *afford, uint64_t target, const char *token)
+{
+	int n;
+
+	n = snprintf(dst, cap,
+		     "(:capability-request :schema-version 1 :sim-tick %llu :seq 1 "
+		     ":agent-id %llu :world-version %llu :agent-version %llu :expiry %llu "
+		     ":affordance-id %s :arguments (:target %llu) :preconditions () "
+		     ":constraints () :resume-token \"%s\" :sketch-id \"sketch\" "
+		     ":cursor \"cursor\")",
+		     (unsigned long long)tick, (unsigned long long)actor,
+		     (unsigned long long)world, (unsigned long long)agent,
+		     (unsigned long long)(tick + 8u), afford, (unsigned long long)target, token);
+	if (n < 0 || (size_t)n >= cap)
+		return -1;
+	return n;
+}
+
+/* A harvest bumps the live world counter. A move stamped with the
+ * version latched at tick open still steps. A packet behind that
+ * body's agent counter stays put. After the tick closes, a packet
+ * behind the new latch stays put and a current one steps.
+ */
+static void test_same_tick(const struct sim_ruleset *rs, void *image)
+{
+	struct proto_action tick;
+	char text[512];
+	uint64_t deer = 0;
+	uint64_t mark = 0;
+	uint64_t harvester = 0;
+	uint64_t walker = 0;
+	uint64_t world = 0;
+	uint64_t opened = 0;
+	uint64_t tick_now = 0;
+	uint64_t agent = 0;
+	uint64_t walker_actor;
+	uint64_t harvest_actor;
+	int32_t qty = 0;
+	int32_t hx = 0;
+	int32_t hy = 0;
+	int32_t wx = 0;
+	int32_t wy = 0;
+	int32_t sx = 0;
+	int32_t sy = 0;
+	uint16_t code = 0;
+	uint32_t flag = 0;
+
+	paint(80, 80, 90, 84, PROTO_TERRAIN_PLAINS);
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 81, 80, 5, 5, &deer) == 0,
+	       "place harvest deer");
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 84, 82, 1, 1, &mark) == 0,
+	       "place move mark");
+	expect(ruleset6_test_unit(80, 80, 7, &harvester) == 0, "place harvester");
+	expect(ruleset6_test_unit(80, 82, 7, &walker) == 0, "place walker");
+	harvest_actor = PROTO_UNIT_ACTOR_BASE + harvester;
+	walker_actor = PROTO_UNIT_ACTOR_BASE + walker;
+
+	memset(&tick, 0, sizeof tick);
+	rs->apply(image, &tick);
+	expect(ruleset6_test_clock(&tick_now, &world) == 0, "clock at open");
+	expect(ruleset6_test_qty(deer, &qty) == 0 && qty == 5, "deer stock before");
+	expect(ruleset6_test_at(harvester, &hx, &hy) == 0 && hx == 80 && hy == 80, "harvester cell");
+	expect(ruleset6_test_at(walker, &wx, &wy) == 0 && wx == 80 && wy == 82, "walker cell");
+	expect(ruleset6_test_agent_version(walker, &agent) == 0, "walker agent before");
+
+	expect(cap_text(text, sizeof text, tick_now, world, 0, harvest_actor, "harvest", deer,
+			"harvest-token") > 0,
+	       "harvest text");
+	expect(ruleset6_test_capability(image, harvest_actor, text, &code, &flag) == 0,
+	       "harvest result");
+	expect(code == (uint16_t)PROTO_RESULT_OK && flag == 0u, "harvest ok");
+	expect(ruleset6_test_qty(deer, &qty) == 0 && qty == 4, "deer stock changed");
+	expect(ruleset6_test_clock(&tick_now, &opened) == 0 && opened > world, "harvest bumped world");
+	expect(ruleset6_test_at(harvester, &hx, &hy) == 0 && hx == 80 && hy == 80, "harvester stayed");
+
+	expect(cap_text(text, sizeof text, tick_now, world, agent, walker_actor, "move-to", mark,
+			"move-token") > 0,
+	       "move text");
+	expect(ruleset6_test_capability(image, walker_actor, text, &code, &flag) == 0, "move result");
+	expect(code == (uint16_t)PROTO_RESULT_OK && flag == 0u, "move ok");
+	expect(ruleset6_test_at(walker, &sx, &sy) == 0 && sx == wx + 1 && sy == wy, "walker stepped");
+
+	expect(cap_text(text, sizeof text, tick_now, world, agent, walker_actor, "move-to", mark,
+			"agent-stale") > 0,
+	       "agent stale text");
+	expect(ruleset6_test_capability(image, walker_actor, text, &code, &flag) == 0,
+	       "agent stale result");
+	expect(code == (uint16_t)PROTO_VIEW_REJECT_STALE && flag == 1u, "agent behind is stale");
+	expect(ruleset6_test_at(walker, &sx, &sy) == 0 && sx == wx + 1 && sy == wy,
+	       "agent stale stayed");
+
+	rs->apply(image, &tick);
+	expect(ruleset6_test_clock(&tick_now, &opened) == 0 && opened > world, "tick opened ahead");
+	expect(ruleset6_test_agent_version(walker, &agent) == 0 && agent > 0, "walker agent after step");
+	wx = sx;
+	wy = sy;
+
+	expect(cap_text(text, sizeof text, tick_now, world, agent, walker_actor, "move-to", mark,
+			"world-stale") > 0,
+	       "world stale text");
+	expect(ruleset6_test_capability(image, walker_actor, text, &code, &flag) == 0,
+	       "world stale result");
+	expect(code == (uint16_t)PROTO_VIEW_REJECT_STALE && flag == 1u, "world behind is stale");
+	expect(ruleset6_test_at(walker, &sx, &sy) == 0 && sx == wx && sy == wy, "world stale stayed");
+
+	expect(cap_text(text, sizeof text, tick_now, opened, agent, walker_actor, "move-to", mark,
+			"move-again") > 0,
+	       "current text");
+	expect(ruleset6_test_capability(image, walker_actor, text, &code, &flag) == 0,
+	       "current result");
+	expect(code == (uint16_t)PROTO_RESULT_OK && flag == 0u, "current ok");
+	expect(ruleset6_test_at(walker, &sx, &sy) == 0 && sx == wx + 1 && sy == wy, "walker stepped again");
+}
+
 int main(void)
 {
 	const char *path = "/home/gamed/testgame7/sim/testgame7_200x200.str";
@@ -293,6 +413,7 @@ int main(void)
 
 	test_slope();
 	test_room(rs, image);
+	test_same_tick(rs, image);
 
 	rs->set_persist(1);
 	expect(rs->save(image, &saved, &saved_n) == 0 && saved != NULL, "save");
