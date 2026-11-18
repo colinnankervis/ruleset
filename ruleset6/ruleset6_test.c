@@ -1,5 +1,6 @@
 /* Load the prepared STR6, check the 9 by 9, and stamp a watermark. */
 #include "rulesets/ruleset6.h"
+#include "sim_event.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,13 @@ int ruleset6_test_agent_version(uint64_t object_id, uint64_t *out);
 int ruleset6_test_qty(uint64_t object_id, int32_t *out);
 int ruleset6_test_capability(void *image, uint64_t actor, const char *text, uint16_t *code,
 			     uint32_t *flag);
+int ruleset6_test_gm(int32_t x, int32_t y, uint64_t account);
+int ruleset6_test_body(uint64_t object_id, uint32_t *kind, uint64_t *actor, uint32_t *caste,
+		       uint32_t *inv_n, int32_t *qty, int *minded);
+int ruleset6_test_events_clear(void);
+int ruleset6_test_event_n(uint32_t *out);
+int ruleset6_test_event(uint32_t index, struct sim_event *out);
+int ruleset6_test_last_result(uint16_t *code, uint64_t *target);
 
 static int fails;
 
@@ -355,6 +363,451 @@ static void test_same_tick(const struct sim_ruleset *rs, void *image)
 	expect(ruleset6_test_at(walker, &sx, &sy) == 0 && sx == wx + 1 && sy == wy, "walker stepped again");
 }
 
+static const struct proto_map_object *designation_at(const struct proto_map6_chunk *chunk,
+						    int32_t x, int32_t y, uint32_t designation)
+{
+	const struct proto_map6_cell *cells;
+	const struct proto_map_object *objects;
+	uint32_t i;
+
+	if (chunk == NULL)
+		return NULL;
+	cells = (const struct proto_map6_cell *)(chunk + 1);
+	objects = (const struct proto_map_object *)(cells + chunk->cell_count);
+	for (i = 0; i < chunk->object_count && i < PROTO_MAP5_OBJECT_CAP; i++) {
+		if (objects[i].x == x && objects[i].y == y &&
+		    objects[i].designation_id == designation)
+			return &objects[i];
+	}
+	return NULL;
+}
+
+static int count_kind(uint16_t kind)
+{
+	uint32_t n = 0;
+	uint32_t i;
+	int found = 0;
+
+	if (ruleset6_test_event_n(&n) != 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		struct sim_event ev;
+
+		if (ruleset6_test_event(i, &ev) != 0)
+			continue;
+		if (ev.kind == kind)
+			found++;
+	}
+	return found;
+}
+
+static int take_kind(uint16_t kind, int which, struct sim_event *out)
+{
+	uint32_t n = 0;
+	uint32_t i;
+	int seen = 0;
+
+	if (out == NULL || ruleset6_test_event_n(&n) != 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		struct sim_event ev;
+
+		if (ruleset6_test_event(i, &ev) != 0)
+			continue;
+		if (ev.kind != kind)
+			continue;
+		if (seen == which) {
+			*out = ev;
+			return 0;
+		}
+		seen++;
+	}
+	return -1;
+}
+
+static void put_designation(struct proto_action *slot, const char *prefix, uint16_t kind)
+{
+	size_t n = 0;
+
+	if (prefix != NULL) {
+		n = strlen(prefix);
+		memcpy(slot->resume_token, prefix, n);
+	}
+	slot->resume_token[n] = (uint8_t)(kind & 0xffu);
+	slot->resume_token[n + 1u] = (uint8_t)((kind >> 8) & 0xffu);
+	slot->token_len = (uint16_t)(n + 2u);
+}
+
+static void post_birth(const struct sim_ruleset *rs, void *image, uint64_t gm, uint64_t owner,
+		       uint64_t caste, uint16_t kind, int32_t x, int32_t y, const char *prefix)
+{
+	struct proto_action slot;
+
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = gm;
+	slot.action_id = (uint16_t)PROTO_ACTION_SPAWNUNIT;
+	slot.target_id = caste;
+	slot.reserved1 = owner;
+	slot.x = x;
+	slot.y = y;
+	put_designation(&slot, prefix, kind);
+	rs->apply(image, &slot);
+}
+
+static void post_cell(const struct sim_ruleset *rs, void *image, uint64_t gm, uint16_t action,
+		     int32_t x, int32_t y)
+{
+	struct proto_action slot;
+
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = gm;
+	slot.action_id = action;
+	slot.x = x;
+	slot.y = y;
+	rs->apply(image, &slot);
+}
+
+/* Birth binds a mind and writes no quantity. Death keeps the object
+ * id, writes the corpse, and logs the mind before the clear. A packed
+ * corpse destroyed by the game master records each item first.
+ */
+static void test_lives(const struct sim_ruleset *rs, void *image)
+{
+	const struct proto_map6_chunk *chunk = image;
+	const struct proto_map_object *obj;
+	struct sim_event ev;
+	struct sim_event item;
+	struct sim_event body;
+	uint64_t gm = 42;
+	uint64_t owner = PROTO_AGENT_ACTOR_BASE + 9ull;
+	uint64_t deer = 0;
+	uint64_t unit = 0;
+	uint64_t hall = 0;
+	uint64_t mind = 0;
+	uint32_t kind = 0;
+	uint32_t caste = 0;
+	uint32_t inv_n = 0;
+	uint64_t actor = 0;
+	int32_t qty = 0;
+	int minded = 0;
+	uint16_t code = 0;
+	uint64_t target = 1;
+
+	paint(100, 100, 100, 108, PROTO_TERRAIN_PLAINS);
+	expect(ruleset6_test_gm(100, 102, gm) == 0, "plant gm");
+
+	expect(ruleset6_test_events_clear() == 0, "clear bad birth");
+	post_birth(rs, image, gm, owner, 11, (uint16_t)RULESET6_KIND_DEER, 100, 100, NULL);
+	expect(ruleset6_test_last_result(&code, &target) == 0, "bad birth result");
+	expect(code == (uint16_t)PROTO_RESULT_NOT_AFFORDED, "carcass birth refused");
+	expect(count_kind((uint16_t)SIM_EVENT_BIRTH) == 0, "carcass birth logs nothing");
+
+	expect(ruleset6_test_events_clear() == 0, "clear deer birth");
+	post_birth(rs, image, gm, owner, 11, (uint16_t)RULESET6_KIND_DEER_LIVE, 100, 100,
+		   "player:1");
+	expect(ruleset6_test_last_result(&code, &target) == 0, "deer birth result");
+	expect(code == (uint16_t)PROTO_RESULT_OK && target == 11u, "deer birth ok");
+	chunk = image;
+	obj = designation_at(chunk, 100, 100, RULESET6_KIND_DEER_LIVE);
+	expect(obj != NULL, "live deer published");
+	if (obj == NULL)
+		return;
+	deer = obj->object_id;
+	mind = PROTO_UNIT_ACTOR_BASE + deer;
+	expect(obj->actor_id == mind && obj->caste_id == 11u, "live deer mind");
+	expect(ruleset6_test_body(deer, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0,
+	       "read live deer");
+	expect(kind == RULESET6_KIND_DEER_LIVE && actor == mind && caste == 11u && inv_n == 0 &&
+		       qty == INT32_MIN && minded == 1,
+	       "live deer has no quantity");
+	expect(count_kind((uint16_t)SIM_EVENT_BIRTH) == 1, "one birth");
+	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_CREATED) == 0, "birth is not a create");
+	expect(take_kind((uint16_t)SIM_EVENT_BIRTH, 0, &ev) == 0, "birth row");
+	expect(ev.have_actor && ev.actor_id == mind && ev.actor_id != gm, "birth actor is the mind");
+	expect(ev.have_entity && ev.entity_id == deer, "birth entity");
+	expect(ev.have_caste && ev.caste_id == 11u, "birth caste");
+	expect(ev.have_entity_kind && ev.entity_kind == RULESET6_KIND_DEER_LIVE, "birth kind");
+	expect(ev.have_xy && ev.x == 100 && ev.y == 100, "birth cell");
+	expect(!ev.have_amount && !ev.have_target_actor, "birth has no amount");
+	expect(ev.have_source && strcmp(ev.source, "gm") == 0, "birth source");
+	expect(ev.have_detail && strcmp(ev.detail, "birth") == 0, "birth detail");
+
+	expect(ruleset6_test_events_clear() == 0, "clear deer death");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 100, 100);
+	expect(ruleset6_test_last_result(&code, &target) == 0, "deer death result");
+	expect(code == (uint16_t)PROTO_RESULT_OK && target == 0, "deer death ok");
+	expect(ruleset6_test_body(deer, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0,
+	       "read deer corpse");
+	expect(kind == RULESET6_KIND_DEER && actor == 0 && caste == 0 && inv_n == 0 && qty == 5 &&
+		       minded == 0,
+	       "deer corpse keeps the id");
+	chunk = image;
+	obj = map6_object(chunk, deer);
+	expect(obj != NULL && obj->actor_id == 0 && obj->caste_id == 0 &&
+		       obj->designation_id == RULESET6_KIND_DEER,
+	       "corpse published without a mind");
+	expect(count_kind((uint16_t)SIM_EVENT_DEATH) == 1, "one death");
+	expect(take_kind((uint16_t)SIM_EVENT_DEATH, 0, &ev) == 0, "death row");
+	expect(ev.have_actor && ev.actor_id == mind, "death still names the mind");
+	expect(ev.have_entity && ev.entity_id == deer, "death entity");
+	expect(ev.have_caste && ev.caste_id == 11u, "death caste before the clear");
+	expect(ev.have_entity_kind && ev.entity_kind == RULESET6_KIND_DEER, "death corpse kind");
+	expect(ev.have_amount && ev.amount == 5, "death quantity");
+	expect(ev.have_xy && ev.x == 100 && ev.y == 100, "death cell");
+	expect(ev.have_source && strcmp(ev.source, "gm") == 0, "death source");
+	expect(ev.have_detail && strcmp(ev.detail, "death") == 0, "death detail");
+
+	expect(ruleset6_test_events_clear() == 0, "clear unit birth");
+	post_birth(rs, image, gm, owner, 12, (uint16_t)RULESET6_KIND_UNIT, 100, 104, NULL);
+	expect(ruleset6_test_last_result(&code, &target) == 0, "unit birth result");
+	expect(code == (uint16_t)PROTO_RESULT_OK && target == 12u, "unit birth ok");
+	chunk = image;
+	obj = designation_at(chunk, 100, 104, RULESET6_KIND_UNIT);
+	expect(obj != NULL, "unit published");
+	if (obj == NULL)
+		return;
+	unit = obj->object_id;
+	expect(obj->actor_id == PROTO_UNIT_ACTOR_BASE + unit, "unit token length 2 bound a mind");
+	expect(ruleset6_test_stock(unit, 1) == 0, "stock one meat");
+	expect(ruleset6_test_events_clear() == 0, "clear unit death");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 100, 104);
+	expect(ruleset6_test_body(unit, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0,
+	       "read dead unit");
+	expect(kind == RULESET6_KIND_DEAD_UNIT && minded == 0 && inv_n == 1 && qty == INT32_MIN,
+	       "dead unit keeps its pack");
+	expect(take_kind((uint16_t)SIM_EVENT_DEATH, 0, &ev) == 0, "unit death row");
+	expect(ev.have_entity_kind && ev.entity_kind == RULESET6_KIND_DEAD_UNIT && !ev.have_amount,
+	       "unit death has no quantity");
+
+	expect(ruleset6_test_events_clear() == 0, "clear destroy");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DESTROY, 100, 104);
+	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_DESTROYED) == 2, "item then body");
+	expect(take_kind((uint16_t)SIM_EVENT_ENTITY_DESTROYED, 0, &item) == 0, "destroyed item");
+	expect(take_kind((uint16_t)SIM_EVENT_ENTITY_DESTROYED, 1, &body) == 0, "destroyed body");
+	expect(!item.have_actor && item.have_entity_kind && item.entity_kind == RULESET6_KIND_MEAT &&
+		       item.have_amount && item.amount == 1 && !item.have_xy && item.have_source &&
+		       strcmp(item.source, "gm") == 0 && item.have_detail &&
+		       strcmp(item.detail, "destroy") == 0 && item.entity_id != unit,
+	       "meat leaves before the corpse");
+	expect(!body.have_actor && body.have_entity && body.entity_id == unit && body.have_entity_kind &&
+		       body.entity_kind == RULESET6_KIND_DEAD_UNIT && body.have_amount &&
+		       body.amount == 1 && body.have_xy && body.x == 100 && body.y == 104 &&
+		       body.have_source && strcmp(body.source, "gm") == 0,
+	       "corpse destroy has no mind");
+
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, NULL, 0, 100, 106, 0, 100, &hall) == 0,
+	       "place hall");
+	expect(ruleset6_test_events_clear() == 0, "clear hall death");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 100, 106);
+	expect(ruleset6_test_last_result(&code, &target) == 0, "hall death result");
+	expect(code == (uint16_t)PROTO_RESULT_NOT_AFFORDED && target == 0, "hall death refused");
+	expect(count_kind((uint16_t)SIM_EVENT_DEATH) == 0, "hall death logs nothing");
+	expect(ruleset6_test_body(hall, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0,
+	       "read hall");
+	expect(kind == RULESET6_KIND_HALL && minded == 0, "hall stays a hall");
+}
+
+static void close_empty(const struct sim_ruleset *rs, void *image)
+{
+	struct proto_action tick;
+
+	memset(&tick, 0, sizeof tick);
+	rs->apply(image, &tick);
+}
+
+static void post_action(const struct sim_ruleset *rs, void *image, uint64_t actor, uint16_t action,
+			int32_t x, int32_t y, uint64_t target)
+{
+	struct proto_action slot;
+
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = actor;
+	slot.action_id = action;
+	slot.x = x;
+	slot.y = y;
+	slot.target_id = target;
+	rs->apply(image, &slot);
+}
+
+static int count_detail(uint16_t kind, const char *detail)
+{
+	uint32_t n = 0;
+	uint32_t i;
+	int found = 0;
+
+	if (ruleset6_test_event_n(&n) != 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		struct sim_event ev;
+
+		if (ruleset6_test_event(i, &ev) != 0)
+			continue;
+		if (ev.kind == kind && ev.have_detail && strcmp(ev.detail, detail) == 0)
+			found++;
+	}
+	return found;
+}
+
+static int take_detail(uint16_t kind, const char *detail, struct sim_event *out)
+{
+	uint32_t n = 0;
+	uint32_t i;
+
+	if (out == NULL || ruleset6_test_event_n(&n) != 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		struct sim_event ev;
+
+		if (ruleset6_test_event(i, &ev) != 0)
+			continue;
+		if (ev.kind == kind && ev.have_detail && strcmp(ev.detail, detail) == 0) {
+			*out = ev;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+/* A painted hall is not first contact. Contact is the first 9x9 in
+ * which that caste sees the kind. Harvest and deposit each score once.
+ */
+static void test_history(const struct sim_ruleset *rs, void *image)
+{
+	const struct proto_map6_chunk *chunk;
+	const struct proto_map_object *obj;
+	struct sim_event ev;
+	char text[512];
+	uint64_t gm = 42;
+	uint64_t owner = PROTO_AGENT_ACTOR_BASE + 9ull;
+	uint64_t hall = 0;
+	uint64_t unit = 0;
+	uint64_t deer = 0;
+	uint64_t meat = 0;
+	uint64_t mind = 0;
+	uint64_t tick_now = 0;
+	uint64_t world = 0;
+	uint64_t agent = 0;
+	uint16_t code = 0;
+	uint32_t flag = 0;
+
+	paint(150, 150, 158, 154, PROTO_TERRAIN_PLAINS);
+	paint(190, 190, 190, 190, PROTO_TERRAIN_PLAINS);
+	close_empty(rs, image);
+	expect(ruleset6_test_events_clear() == 0, "clear before paint contact");
+
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 152, 150, RULESET6_KIND_HALL);
+	expect(ruleset6_test_last_result(&code, &hall) == 0, "hall create result");
+	expect(code == (uint16_t)PROTO_RESULT_OK, "hall create ok");
+	chunk = image;
+	obj = designation_at(chunk, 152, 150, RULESET6_KIND_HALL);
+	expect(obj != NULL, "hall published");
+	if (obj == NULL)
+		return;
+	hall = obj->object_id;
+	expect(count_kind((uint16_t)SIM_EVENT_FIRST_CONTACT) == 0, "paint is not contact");
+
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 190, 190, RULESET6_KIND_DEER);
+	expect(count_kind((uint16_t)SIM_EVENT_FIRST_CONTACT) == 0, "far carcass is not contact");
+
+	expect(ruleset6_test_events_clear() == 0, "clear before birth contact");
+	post_birth(rs, image, gm, owner, 13, (uint16_t)RULESET6_KIND_UNIT, 152, 151, NULL);
+	chunk = image;
+	obj = designation_at(chunk, 152, 151, RULESET6_KIND_UNIT);
+	expect(obj != NULL, "history unit published");
+	if (obj == NULL)
+		return;
+	unit = obj->object_id;
+	mind = PROTO_UNIT_ACTOR_BASE + unit;
+	expect(count_detail((uint16_t)SIM_EVENT_FIRST_CONTACT, "contact") == 2, "two kinds");
+	expect(take_detail((uint16_t)SIM_EVENT_FIRST_CONTACT, "contact", &ev) == 0, "contact row");
+	expect(ev.have_caste && ev.caste_id == 13u && ev.have_actor && ev.actor_id == mind &&
+		       ev.have_entity && ev.entity_id == unit && ev.have_source &&
+		       strcmp(ev.source, "world") == 0 && sim_event_rank(&ev) == 1,
+	       "contact names the caste");
+	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_CREATED) == 0, "seeing a hall is not a create");
+
+	close_empty(rs, image);
+	expect(count_detail((uint16_t)SIM_EVENT_FIRST_CONTACT, "contact") == 2,
+	       "second view is quiet");
+
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 153, 151, 5, 5, &deer) == 0,
+	       "place history deer");
+	expect(ruleset6_test_events_clear() == 0, "clear before deer contact");
+	close_empty(rs, image);
+	expect(count_detail((uint16_t)SIM_EVENT_FIRST_CONTACT, "contact") == 1, "deer contact");
+	expect(take_detail((uint16_t)SIM_EVENT_FIRST_CONTACT, "contact", &ev) == 0 &&
+		       ev.have_entity_kind && ev.entity_kind == RULESET6_KIND_DEER,
+	       "deer kind");
+
+	expect(ruleset6_test_events_clear() == 0, "clear before bad harvest");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_HARVEST, 0, 0, 1);
+	expect(take_kind((uint16_t)SIM_EVENT_COMMAND_REJECTED, 0, &ev) == 0, "harvest reject row");
+	expect(ev.have_action && ev.action_id == (uint16_t)PROTO_ACTION_HARVEST &&
+		       sim_event_rank(&ev) == 4,
+	       "harvest reject ranks 4");
+
+	expect(ruleset6_test_events_clear() == 0, "clear before harvest");
+	expect(ruleset6_test_clock(&tick_now, &world) == 0, "harvest clock");
+	expect(ruleset6_test_agent_version(unit, &agent) == 0, "harvest agent");
+	expect(cap_text(text, sizeof text, tick_now, world, agent, mind, "harvest", deer,
+			"history-harvest") > 0,
+	       "harvest text");
+	expect(ruleset6_test_capability(image, mind, text, &code, &flag) == 0, "history harvest");
+	expect(code == (uint16_t)PROTO_RESULT_OK && flag == 0u, "history harvest ok");
+	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_CREATED) == 1, "one meat create");
+	expect(count_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "harvest") == 1, "one harvest score");
+	expect(take_kind((uint16_t)SIM_EVENT_ENTITY_CREATED, 0, &ev) == 0, "meat create");
+	meat = ev.entity_id;
+	expect(ev.have_detail && strcmp(ev.detail, "harvest") == 0 && sim_event_rank(&ev) == 2,
+	       "meat create stays existence");
+	expect(take_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "harvest", &ev) == 0, "harvest row");
+	expect(ev.have_action && ev.action_id == (uint16_t)PROTO_ACTION_HARVEST && ev.have_amount &&
+		       ev.amount == 1 && ev.have_entity_kind &&
+		       ev.entity_kind == RULESET6_KIND_MEAT && ev.have_entity &&
+		       ev.entity_id == deer && ev.have_target && ev.target_id == unit &&
+		       ev.have_old && strcmp(ev.old_value, "5") == 0 && ev.have_new &&
+		       strcmp(ev.new_value, "4") == 0 && ev.have_source &&
+		       strcmp(ev.source, "agent") == 0 && sim_event_rank(&ev) == 3,
+	       "harvest score");
+
+	close_empty(rs, image);
+	expect(ruleset6_test_events_clear() == 0, "clear before deposit");
+	expect(ruleset6_test_clock(&tick_now, &world) == 0, "deposit clock");
+	expect(ruleset6_test_agent_version(unit, &agent) == 0, "deposit agent");
+	expect(cap_text(text, sizeof text, tick_now, world, agent, mind, "deposit", meat,
+			"history-deposit") > 0,
+	       "deposit text");
+	expect(ruleset6_test_capability(image, mind, text, &code, &flag) == 0, "history deposit");
+	expect(code == (uint16_t)PROTO_RESULT_OK && flag == 0u, "history deposit ok");
+	expect(count_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "deposit") == 1, "one deposit score");
+	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_CREATED) == 0, "deposit creates nothing");
+	expect(take_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "deposit", &ev) == 0, "deposit row");
+	expect(ev.have_action && ev.action_id == (uint16_t)PROTO_ACTION_DEPOSIT && ev.have_amount &&
+		       ev.amount == 1 && ev.have_entity_kind &&
+		       ev.entity_kind == RULESET6_KIND_MEAT && ev.have_entity &&
+		       ev.entity_id == unit && ev.have_target && ev.target_id == hall &&
+		       ev.have_target_kind && ev.target_kind == RULESET6_KIND_HALL && ev.have_old &&
+		       strcmp(ev.old_value, "0") == 0 && ev.have_new && strcmp(ev.new_value, "1") == 0 &&
+		       ev.have_source && strcmp(ev.source, "agent") == 0 && sim_event_rank(&ev) == 3,
+	       "deposit score");
+
+	expect(ruleset6_test_events_clear() == 0, "clear before terrain");
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, 150, 150,
+		    PROTO_TERRAIN_FOREST);
+	expect(count_detail((uint16_t)SIM_EVENT_COMMAND_ACCEPTED, "terrain") == 1, "one terrain edit");
+	expect(take_detail((uint16_t)SIM_EVENT_COMMAND_ACCEPTED, "terrain", &ev) == 0, "terrain row");
+	expect(ev.have_xy && ev.x == 150 && ev.y == 150 && ev.have_amount && ev.amount == 4 &&
+		       ev.have_old && strcmp(ev.old_value, "3") == 0 && ev.have_new &&
+		       strcmp(ev.new_value, "4") == 0 && ev.have_source &&
+		       strcmp(ev.source, "gm") == 0 && sim_event_rank(&ev) == 5,
+	       "terrain rank");
+	expect(ruleset6_test_events_clear() == 0, "clear before same terrain");
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, 150, 150,
+		    PROTO_TERRAIN_FOREST);
+	expect(count_detail((uint16_t)SIM_EVENT_COMMAND_ACCEPTED, "terrain") == 0,
+	       "same terrain writes nothing");
+}
+
 int main(void)
 {
 	const char *path = "/home/gamed/testgame7/sim/testgame7_200x200.str";
@@ -414,6 +867,8 @@ int main(void)
 	test_slope();
 	test_room(rs, image);
 	test_same_tick(rs, image);
+	test_lives(rs, image);
+	test_history(rs, image);
 
 	rs->set_persist(1);
 	expect(rs->save(image, &saved, &saved_n) == 0 && saved != NULL, "save");

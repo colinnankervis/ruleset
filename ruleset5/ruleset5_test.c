@@ -3461,22 +3461,77 @@ static int open_neighbor(const struct proto_map_chunk *image, int32_t x, int32_t
 	return 0;
 }
 
+static int rank_of(uint16_t kind)
+{
+	struct sim_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = kind;
+	return sim_event_rank(&ev);
+}
+
+static int rank_action(uint16_t kind, uint16_t action, const char *detail)
+{
+	struct sim_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = kind;
+	ev.action_id = action;
+	ev.have_action = 1;
+	if (detail != NULL) {
+		snprintf(ev.detail, sizeof ev.detail, "%s", detail);
+		ev.have_detail = 1;
+	}
+	return sim_event_rank(&ev);
+}
+
 static void check_ranks(void)
 {
 	struct sim_event ev;
 
-	expect(sim_event_rank((uint16_t)SIM_EVENT_WORLD_START) == 1, "rank start");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_SEASON) == 1, "rank season");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_ENTITY_CREATED) == 2, "rank created");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_TRACE_MODE) == 2, "rank trace mode");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_LOG_DROP) == 2, "rank drop");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_COMMAND_REJECTED) == 3, "rank rejected");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_COMMAND_ACCEPTED) == 4, "rank accepted");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_POSITION_SETTLED) == 5, "rank position");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_INVENTORY_CHANGE) == 6, "rank inventory");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_VITALS_CHANGE) == 7, "rank vitals");
-	expect(sim_event_rank((uint16_t)SIM_EVENT_AFFORDANCE_REBUILT) == 8, "rank rebuilt");
-	expect(sim_event_rank(0) == 0, "rank none");
+	expect(rank_of((uint16_t)SIM_EVENT_WORLD_START) == 1, "rank start");
+	expect(rank_of((uint16_t)SIM_EVENT_SEASON) == 1, "rank season");
+	expect(rank_of((uint16_t)SIM_EVENT_FIRST_CONTACT) == 1, "rank contact");
+	expect(rank_of((uint16_t)SIM_EVENT_ENTITY_CREATED) == 2, "rank created");
+	expect(rank_of((uint16_t)SIM_EVENT_BIRTH) == 2, "rank birth");
+	expect(rank_of((uint16_t)SIM_EVENT_DEATH) == 2, "rank death");
+	expect(rank_of((uint16_t)SIM_EVENT_LOG_DROP) == 2, "rank drop");
+	expect(rank_action((uint16_t)SIM_EVENT_ENTITY_CREATED, 0, "harvest") == 2,
+	       "rank meat create");
+	expect(rank_of((uint16_t)SIM_EVENT_TRACE_MODE) == 9, "rank trace mode");
+	expect(rank_of((uint16_t)SIM_EVENT_TRACE_TARGET) == 10, "rank trace target");
+	expect(rank_of((uint16_t)SIM_EVENT_COMMAND_REJECTED) == 7, "rank rejected");
+	expect(rank_action((uint16_t)SIM_EVENT_COMMAND_REJECTED, (uint16_t)PROTO_ACTION_HARVEST,
+			   "not_afforded") == 4,
+	       "rank harvest reject");
+	expect(rank_action((uint16_t)SIM_EVENT_COMMAND_REJECTED, (uint16_t)PROTO_ACTION_DEPOSIT,
+			   "full") == 4,
+	       "rank deposit reject");
+	expect(rank_action((uint16_t)SIM_EVENT_COMMAND_REJECTED, (uint16_t)PROTO_ACTION_W,
+			   "not_afforded") == 7,
+	       "rank move reject");
+	expect(rank_of((uint16_t)SIM_EVENT_COMMAND_ACCEPTED) == 7, "rank accepted");
+	expect(rank_action((uint16_t)SIM_EVENT_COMMAND_ACCEPTED,
+			   (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, "terrain") == 5,
+	       "rank terrain");
+	expect(rank_of((uint16_t)SIM_EVENT_POSITION_SETTLED) == 7, "rank position");
+	expect(rank_of((uint16_t)SIM_EVENT_INVENTORY_CHANGE) == 8, "rank inventory");
+	expect(rank_action((uint16_t)SIM_EVENT_INVENTORY_CHANGE, (uint16_t)PROTO_ACTION_HARVEST,
+			   "harvest") == 3,
+	       "rank harvest");
+	expect(rank_action((uint16_t)SIM_EVENT_INVENTORY_CHANGE, (uint16_t)PROTO_ACTION_DEPOSIT,
+			   "deposit") == 3,
+	       "rank deposit");
+	expect(rank_action((uint16_t)SIM_EVENT_INVENTORY_CHANGE, (uint16_t)PROTO_ACTION_PICKUP,
+			   "pickup") == 8,
+	       "rank pickup");
+	expect(rank_action((uint16_t)SIM_EVENT_INVENTORY_CHANGE, (uint16_t)PROTO_ACTION_DROP, "drop") ==
+		       8,
+	       "rank drop carry");
+	expect(rank_of((uint16_t)SIM_EVENT_VITALS_CHANGE) == 8, "rank vitals");
+	expect(rank_of((uint16_t)SIM_EVENT_AFFORDANCE_REBUILT) == 8, "rank rebuilt");
+	expect(sim_event_rank(NULL) == 0, "rank null");
+	expect(rank_of(0) == 0, "rank none");
 	expect(sim_event_kind_name((uint16_t)SIM_EVENT_LOG_DROP) != NULL &&
 		       strcmp(sim_event_kind_name((uint16_t)SIM_EVENT_LOG_DROP), "log_drop") == 0,
 	       "name drop");
@@ -3504,9 +3559,12 @@ static void check_ranks(void)
 	expect(sim_event_keep(&ev, SIM_TRACE_ENTITY, 11) == 1, "keep entity");
 }
 
-/* Trace off keeps the coarse create row. Trace on records the
- * command, the side effects, and the rebuild at the pre-increment
- * tick. The callback is cleared before return.
+/* The ruleset reports every fact. The history cutoff lives in the
+ * simulation, so trace off no longer drops the command here. Enter
+ * reports the create, the position, the vitals, the accepted
+ * command, and the rebuild. A refused command reports the rejection
+ * and the rebuild.
+ * The callback is cleared before return.
  */
 static void check_log(const struct sim_ruleset *rs)
 {
@@ -3554,18 +3612,27 @@ static void check_log(const struct sim_ruleset *rs)
 	world_before = ver_tail->world_version;
 	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_ENTER, 0, (uint16_t)PROTO_RESULT_OK, 0);
 	ver_tail = tail_of(chunk);
-	expect(log_n == 1 && row_is(0, (uint16_t)SIM_EVENT_ENTITY_CREATED) &&
+	expect(log_n == 5 && row_is(0, (uint16_t)SIM_EVENT_ENTITY_CREATED) &&
 		       log_rows[0].have_detail && strcmp(log_rows[0].detail, "enter") == 0 &&
 		       log_rows[0].have_target_kind && log_rows[0].target_kind == 30u &&
+		       row_is(1, (uint16_t)SIM_EVENT_POSITION_SETTLED) &&
+		       row_is(2, (uint16_t)SIM_EVENT_VITALS_CHANGE) &&
+		       row_is(3, (uint16_t)SIM_EVENT_COMMAND_ACCEPTED) &&
+		       row_is(4, (uint16_t)SIM_EVENT_AFFORDANCE_REBUILT) &&
 		       at_close(&log_rows[0]),
-	       "enter is the coarse row");
+	       "enter reports the body and the command");
 	expect(log_rows[0].world_version > world_before &&
 		       log_rows[0].world_version == ver_tail->world_version,
 	       "enter stamps world_version");
 	log_n = 0;
 	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_HARVEST, 0, (uint16_t)PROTO_RESULT_NOT_AFFORDED,
 	     0);
-	expect(log_n == 0, "silent harvest");
+	expect(log_n == 2 && row_is(0, (uint16_t)SIM_EVENT_COMMAND_REJECTED) &&
+		       log_rows[0].have_detail && strcmp(log_rows[0].detail, "not_afforded") == 0 &&
+		       log_rows[0].have_action &&
+		       log_rows[0].action_id == (uint16_t)PROTO_ACTION_HARVEST &&
+		       row_is(1, (uint16_t)SIM_EVENT_AFFORDANCE_REBUILT),
+	       "refused harvest is reported");
 	expect(!legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_TRACE_MODE), "trace mode hidden");
 	expect(!legal_has(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_TRACE_TARGET),
 	       "trace target hidden");
@@ -3739,7 +3806,10 @@ static void check_log(const struct sim_ruleset *rs)
 	log_n = 0;
 	play(rs, image, ACCOUNT, (uint16_t)PROTO_ACTION_TRACE_MODE, 1,
 	     (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
-	expect(log_n == 0, "trace off is silent");
+	expect(log_n == 2 && row_is(0, (uint16_t)SIM_EVENT_COMMAND_REJECTED) &&
+		       !row_is(0, (uint16_t)SIM_EVENT_TRACE_MODE) &&
+		       row_is(1, (uint16_t)SIM_EVENT_AFFORDANCE_REBUILT),
+	       "trace off reports the refusal");
 	log_n = 0;
 	expect(ruleset5_test_release(image, ACCOUNT) == 0, "release body");
 	expect(log_n == 1 && row_is(0, (uint16_t)SIM_EVENT_ENTITY_RELEASED) &&

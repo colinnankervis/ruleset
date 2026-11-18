@@ -4,9 +4,9 @@ Server-side ruleset. Static library exporting `sim_ruleset6_export`. The body is
 
 The live store is one STR6 file. The cells section is MAP6 version 1. The entity section is OBJ6 version 1. The component bytes are `protocol/docs/architecture/ruleset6.md`. `world_gen` is copied from the cells header and is not changed. A cell write stores the current `sim_tick` in that cell's watermark. The published image is the whole world. Communication extracts the centered 9×9.
 
-A living body stores vitals (type 8) and identity (type 9) together, or it stores neither. A record with only one of those two fails the load. Deer, halls, meat, and a corpse omit both. The account component is the login account. Kind stays the designation. `family_id` on the identity record is written 0. It is not a family.
+A living body stores vitals (type 8) and identity (type 9) together, or it stores neither. A record with only one of those two fails the load. A deer corpse, a hall, meat, and a player or unit corpse omit both. A living deer stores both. The account component is the login account. Kind stays the designation. `family_id` on the identity record is written 0. It is not a family.
 
-Kinds are the macros in `protocol/rulesets/ruleset6.h`: deer 10, meat 11, hall 20, player 30, unit 40. Action ids are `protocol/queue/queue.h`. The actions this map offers are `afford_regs[]` in `ruleset6.c`.
+Kinds are the macros in `protocol/rulesets/ruleset6.h`: deer corpse 10, meat 11, hall 20, player 30, dead player 31, unit 40, dead unit 41, living deer 50. Action ids are `protocol/queue/queue.h`. The actions this map offers are `afford_regs[]` in `ruleset6.c`.
 
 ## Enter, leave, and movement
 
@@ -22,7 +22,7 @@ Deposit's `target_id` is the carried item. `x` and `y` on that command are 0. Th
 
 Pickup and drop use the same range. Pickup takes a positioned item that is not a deer, a hall, or a player, and only when the pack has a free slot. Drop places a carried item on an empty cell. The actor's own cell is occupied. Terrain does not decide a drop.
 
-A unit may W, A, S, D, harvest, deposit, pickup, and drop. It is not a game master. `spawnunit` is the game-master action that creates one. `bump_agent` advances that body's `agent_version` on a change to its position, pack, or vitals. `bump_world` advances `world_version` on a change other observers can see. Neither counter is `generation` or `sim_tick`.
+A unit may W, A, S, D, harvest, deposit, pickup, and drop. It is not a game master. Birth is the game-master action that creates one. The opcode is still 20. `bump_agent` advances that body's `agent_version` on a change to its position, pack, or vitals. `bump_world` advances `world_version` on a change other observers can see. Neither counter is `generation` or `sim_tick`.
 
 A capability's `world_version` is compared with the counter latched when the tick opened. An earlier harvest or deposit in that tick still bumps the live counter and still applies. It does not stale the rest of the tick. A `world_version` behind the latch is stale. `agent_version` remains that body's live counter.
 
@@ -30,11 +30,15 @@ A capability's `world_version` is compared with the counter latched when the tic
 
 ## Other actions
 
-`afford_regs[]` also registers kick, destroy, scan, create, modify-terrain, pause, unpause, trace-mode, and trace-target. Kick, destroy, scan, create, and modify-terrain are offered to a game master. Create places a deer or a hall on an empty enterable cell. Modify-terrain sets terrain 1 through 5 and leaves occupants. Scan does not change the map. Pause is the switch in `set_persist`, not a store field. While the tick is paused, movement, harvest, deposit, pickup, and drop are not afforded. Enter, leave, the trace commands, `spawnunit`, `claim`, and those game-master edits still apply. Trace commands are offered only while `simulation_trace` is on. They do not change the map or the store.
+`afford_regs[]` also registers kick, destroy, death, scan, create, modify-terrain, pause, unpause, trace-mode, and trace-target. Kick, destroy, death, scan, create, and modify-terrain are offered to a game master. Create places a deer corpse or a hall on an empty enterable cell. Death turns one living body into its corpse and leaves the pack. Destroy removes the body and records each carried item before it. Modify-terrain sets terrain 1 through 5 and leaves occupants. Scan does not change the map. Pause is the switch in `set_persist`, not a store field. While the tick is paused, movement, harvest, deposit, pickup, and drop are not afforded. Enter, leave, the trace commands, birth, `claim`, and those game-master edits still apply. Trace commands are offered only while `simulation_trace` is on. They do not change the map or the store.
 
-`PROTO_ACTION_CLAIM` is not in `afford_regs`. Communication posts it when a caste socket registers. The handler writes `owner_account` on every living unit of that caste and leaves every other entity as it is. It does not call `finish_action`, does not bump `world_version`, and does not write the store. A later `spawnunit` still stamps the new body.
+`PROTO_ACTION_CLAIM` is not in `afford_regs`. Communication posts it when a caste socket registers. The handler writes `owner_account` on every living unit of that caste and leaves every other entity as it is. It does not call `finish_action`, does not bump `world_version`, and does not write the store. A later birth still stamps the new body. Harvest still requires kind 10. A living deer is not a harvest target until death writes that corpse.
 
 `legal_actions` on the hook still takes `const struct proto_map_chunk *`. This body casts that pointer to `struct proto_map6_chunk *`. `cell_count` is not at the same offset in the two headers. Do not read a MAP6 count through `proto_map_chunk`.
+
+## History
+
+The ruleset reports the fact and returns. Rank and the history cutoff live in the simulation. A harvest writes `entity_created` for the meat and one inventory row: amount 1, resource kind 11, the deer corpse as the source body, and the hunter's body as the destination. A deposit writes one inventory row: the hunter's body, the hall, the item kind, and the amount. Pickup and drop stay inventory rows without that score. A terrain edit that changes the cell writes `command_accepted` with detail `terrain`, the cell, and the old and new terrain ids. Painting the same id again does not. `first_contact` is one row per caste and entity kind, written from `project` the first time a minded body of that caste has that kind inside its 9×9. Create of a hall or a carcass does not write one unless such a body is shown it. The seen pairs are forgotten when the process loads a world.
 
 ## Persistence
 

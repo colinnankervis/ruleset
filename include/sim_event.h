@@ -1,14 +1,18 @@
 /* One simulation event. The world thread fills this record and
  * enqueues it. The logging thread is the only writer and the only
  * place that chooses simulation_log or simulation_trace. MySQL is
- * not used here. Rank comes from sim_event_rank. A caller-supplied
- * rank is not the routing decision.
+ * not used here. Rank comes from sim_event_rank of the whole event.
+ * A caller-supplied rank is not the routing decision. The history
+ * cutoff lives in the simulation, not in this header.
  */
 
 #ifndef SIM_EVENT_H
 #define SIM_EVENT_H
 
+#include "queue/queue.h"
+
 #include <stdint.h>
+#include <string.h>
 
 enum sim_event_kind {
 	SIM_EVENT_NONE = 0,
@@ -30,7 +34,9 @@ enum sim_event_kind {
 	SIM_EVENT_INVENTORY_CHANGE,
 	SIM_EVENT_VITALS_CHANGE,
 	SIM_EVENT_AFFORDANCE_REBUILT,
-	SIM_EVENT_LOG_DROP
+	SIM_EVENT_LOG_DROP,
+	SIM_EVENT_BIRTH,
+	SIM_EVENT_DEATH
 };
 
 /* Runtime trace filter. Off drops trace rows. All keeps them.
@@ -66,6 +72,19 @@ struct sim_event {
 	uint64_t sim_tick;
 	uint64_t generation;
 	uint64_t world_version;
+	uint64_t caste_id;
+	uint64_t target_actor_id;
+	uint32_t entity_kind;
+	int32_t x;
+	int32_t y;
+	int32_t amount;
+	char source[8];
+	uint8_t have_caste;
+	uint8_t have_target_actor;
+	uint8_t have_entity_kind;
+	uint8_t have_xy;
+	uint8_t have_amount;
+	uint8_t have_source;
 };
 
 typedef void (*ruleset5_log_fn)(const struct sim_event *ev);
@@ -84,9 +103,34 @@ void ruleset6_set_trace(int on);
 void ruleset6_clock(uint64_t *tick, uint64_t *gen, uint64_t *world);
 void ruleset6_request_full(void);
 
-static inline int sim_event_rank(uint16_t kind)
+static inline int sim_detail_is(const struct sim_event *ev, const char *word)
 {
-	switch (kind) {
+	return ev->have_detail && strcmp(ev->detail, word) == 0;
+}
+
+static inline int sim_action_is(const struct sim_event *ev, uint16_t id)
+{
+	return ev->have_action && ev->action_id == id;
+}
+
+/* Harvest and deposit, including a later craft that reuses these
+ * words. Pickup and drop are not economy.
+ */
+static inline int sim_event_economy(const struct sim_event *ev)
+{
+	return sim_detail_is(ev, "harvest") || sim_detail_is(ev, "deposit") ||
+	       sim_action_is(ev, (uint16_t)PROTO_ACTION_HARVEST) ||
+	       sim_action_is(ev, (uint16_t)PROTO_ACTION_DEPOSIT);
+}
+
+/* Rank 6 is unused. 7 and 8 sit above the default history cutoff.
+ * 9 and 10 are the trace controls.
+ */
+static inline int sim_event_rank(const struct sim_event *ev)
+{
+	if (ev == NULL)
+		return 0;
+	switch (ev->kind) {
 	case SIM_EVENT_WORLD_START:
 	case SIM_EVENT_WORLD_STOP:
 	case SIM_EVENT_SESSION_START:
@@ -98,22 +142,28 @@ static inline int sim_event_rank(uint16_t kind)
 	case SIM_EVENT_ENTITY_CREATED:
 	case SIM_EVENT_ENTITY_DESTROYED:
 	case SIM_EVENT_ENTITY_RELEASED:
-	case SIM_EVENT_TRACE_MODE:
-	case SIM_EVENT_TRACE_TARGET:
 	case SIM_EVENT_LOG_DROP:
+	case SIM_EVENT_BIRTH:
+	case SIM_EVENT_DEATH:
 		return 2;
-	case SIM_EVENT_COMMAND_REJECTED:
-		return 3;
-	case SIM_EVENT_COMMAND_ACCEPTED:
-		return 4;
-	case SIM_EVENT_POSITION_SETTLED:
-		return 5;
 	case SIM_EVENT_INVENTORY_CHANGE:
-		return 6;
-	case SIM_EVENT_VITALS_CHANGE:
+		return sim_event_economy(ev) ? 3 : 8;
+	case SIM_EVENT_COMMAND_REJECTED:
+		return sim_event_economy(ev) ? 4 : 7;
+	case SIM_EVENT_COMMAND_ACCEPTED:
+		if (sim_action_is(ev, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) &&
+		    sim_detail_is(ev, "terrain"))
+			return 5;
 		return 7;
+	case SIM_EVENT_POSITION_SETTLED:
+		return 7;
+	case SIM_EVENT_VITALS_CHANGE:
 	case SIM_EVENT_AFFORDANCE_REBUILT:
 		return 8;
+	case SIM_EVENT_TRACE_MODE:
+		return 9;
+	case SIM_EVENT_TRACE_TARGET:
+		return 10;
 	default:
 		return 0;
 	}
@@ -185,6 +235,10 @@ static inline const char *sim_event_kind_name(uint16_t kind)
 		return "affordance_rebuilt";
 	case SIM_EVENT_LOG_DROP:
 		return "log_drop";
+	case SIM_EVENT_BIRTH:
+		return "birth";
+	case SIM_EVENT_DEATH:
+		return "death";
 	default:
 		return NULL;
 	}
