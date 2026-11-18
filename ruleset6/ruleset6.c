@@ -40,6 +40,7 @@ static int trace_config;
 static ruleset6_log_fn log_fn;
 
 static void note_destroyed(struct ecs_world *w, uint64_t actor, uint64_t entity, const char *why);
+static void note_gm_destroyed(struct ecs_world *w, uint32_t slot);
 static uint32_t player_slot(const struct ecs_world *w, uint64_t actor);
 static int unit_body(const struct ecs_world *w, uint32_t slot);
 static uint32_t actor_body(const struct ecs_world *w, uint64_t actor);
@@ -161,7 +162,13 @@ static void destroy_tree(struct ecs_world *w, uint32_t slot, uint64_t actor, con
 	if (w->sparse[slot] == ECS_NONE)
 		return;
 	id = w->id[slot];
-	note_destroyed(w, actor, id, why);
+	/* Harvest still names the hunter. A game-master destroy records
+	 * the item with no mind, before the slot is cleared.
+	 */
+	if (why != NULL && strcmp(why, "destroy") == 0)
+		note_gm_destroyed(w, slot);
+	else
+		note_destroyed(w, actor, id, why);
 	unlink_held(w, id);
 	destroy_slot(w, slot);
 }
@@ -867,14 +874,15 @@ static void collect_gm_mark(const struct ecs_world *w, uint32_t self,
 	add_target(out, n, ~0ull, INT32_MIN, INT32_MIN);
 }
 
-/* Kick, destroy, scan, create, and terrain stay listed and still
- * apply while the tick is paused. The collectors publish them
+/* Kick, destroy, death, scan, create, and terrain stay listed and
+ * still apply while the tick is paused. The collectors publish them
  * only for a game master. Scan reads the cell and does not edit it.
  */
 static int gm_edit(uint16_t action_id)
 {
 	return action_id == (uint16_t)PROTO_ACTION_KICK ||
 	       action_id == (uint16_t)PROTO_ACTION_DESTROY ||
+	       action_id == (uint16_t)PROTO_ACTION_DEATH ||
 	       action_id == (uint16_t)PROTO_ACTION_SCAN ||
 	       action_id == (uint16_t)PROTO_ACTION_CREATE ||
 	       action_id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
@@ -995,6 +1003,7 @@ static const struct {
 	{ (uint16_t)PROTO_ACTION_DEPOSIT, collect_deposit },
 	{ (uint16_t)PROTO_ACTION_KICK, collect_gm_mark },
 	{ (uint16_t)PROTO_ACTION_DESTROY, collect_gm_mark },
+	{ (uint16_t)PROTO_ACTION_DEATH, collect_gm_mark },
 	{ (uint16_t)PROTO_ACTION_SCAN, collect_gm_mark },
 	{ (uint16_t)PROTO_ACTION_CREATE, collect_create },
 	{ (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, collect_terrain },
@@ -1904,6 +1913,8 @@ static int hall_takes_one(const struct ecs_world *w, uint32_t slot)
 	return 1;
 }
 
+static void note_contacts(struct ecs_world *w);
+
 static void project(struct ecs_world *w, struct proto_map6_chunk *chunk)
 {
 	struct proto_map6_cell *cells;
@@ -2021,23 +2032,33 @@ static void project(struct ecs_world *w, struct proto_map6_chunk *chunk)
 		}
 		cargos->pack_count = packs;
 	}
+	note_contacts(w);
 }
 
 static void push_result(struct ecs_world *w, const struct proto_action *slot,
 			uint16_t code, uint32_t detail);
 
+#ifdef RULESET6_TEST
+#define RULESET6_TEST_EVENT_CAP 64u
+static struct sim_event test_events[RULESET6_TEST_EVENT_CAP];
+static uint32_t test_event_n;
+#endif
+
+/* The ruleset reports the fact. Rank and the history cutoff are
+ * the simulation's. A zero rank is not a fact.
+ */
 static void emit_log(struct sim_event *ev)
 {
-	int rank;
-
-	if (ev == NULL || log_fn == NULL)
+	if (ev == NULL)
 		return;
-	rank = sim_event_rank(ev->kind);
-	if (rank <= 0)
+#ifdef RULESET6_TEST
+	if (test_event_n < RULESET6_TEST_EVENT_CAP)
+		test_events[test_event_n++] = *ev;
+#endif
+	if (log_fn == NULL)
 		return;
-	if (rank >= 3 && !trace_config)
+	if (sim_event_rank(ev) <= 0)
 		return;
-	ev->rank = (uint8_t)rank;
 	log_fn(ev);
 }
 
@@ -2112,6 +2133,88 @@ static void note_destroyed(struct ecs_world *w, uint64_t actor, uint64_t entity,
 	ev.have_target = 1;
 	put_target_kind(w, &ev, entity);
 	put_detail(&ev, why);
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+/* A game-master destroy. The row has no mind. Amount is the stored
+ * quantity, or 1 when the entity has none. A positioned body also
+ * stores its cell. Held items are logged by destroy_tree before
+ * this slot is removed.
+ */
+static void note_gm_destroyed(struct ecs_world *w, uint32_t slot)
+{
+	struct sim_event ev;
+
+	if (slot >= ECS_MAX || w->sparse[slot] == ECS_NONE)
+		return;
+	bump_world(w);
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_ENTITY_DESTROYED;
+	ev.entity_id = w->id[slot];
+	ev.have_entity = 1;
+	ev.target_id = ev.entity_id;
+	ev.have_target = 1;
+	if ((w->mask[slot] & ECS_KIND) != 0 && w->kind[slot] != 0) {
+		ev.entity_kind = w->kind[slot];
+		ev.have_entity_kind = 1;
+		ev.target_kind = w->kind[slot];
+		ev.have_target_kind = 1;
+	}
+	if ((w->mask[slot] & ECS_QTY) != 0)
+		ev.amount = w->qty[slot];
+	else
+		ev.amount = 1;
+	ev.have_amount = 1;
+	if ((w->mask[slot] & ECS_POS) != 0) {
+		ev.x = w->x[slot];
+		ev.y = w->y[slot];
+		ev.have_xy = 1;
+	}
+	snprintf(ev.source, sizeof ev.source, "gm");
+	ev.have_source = 1;
+	put_detail(&ev, "destroy");
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+/* Birth and death. actor_id is the mind, captured while it is still
+ * bound. entity_kind is the living designation on a birth and the
+ * corpse designation on a death. The game master is source, not actor.
+ */
+static void note_life(struct ecs_world *w, uint16_t event_kind, uint64_t actor, uint64_t entity,
+		      uint32_t caste, uint32_t body_kind, int32_t x, int32_t y, int have_amount,
+		      int32_t amount, const char *detail)
+{
+	struct sim_event ev;
+
+	bump_world(w);
+	memset(&ev, 0, sizeof ev);
+	ev.kind = event_kind;
+	if (actor != 0) {
+		ev.actor_id = actor;
+		ev.have_actor = 1;
+	}
+	ev.entity_id = entity;
+	ev.have_entity = 1;
+	if (caste != 0) {
+		ev.caste_id = caste;
+		ev.have_caste = 1;
+	}
+	if (body_kind != 0) {
+		ev.entity_kind = body_kind;
+		ev.have_entity_kind = 1;
+	}
+	ev.x = x;
+	ev.y = y;
+	ev.have_xy = 1;
+	if (have_amount) {
+		ev.amount = amount;
+		ev.have_amount = 1;
+	}
+	snprintf(ev.source, sizeof ev.source, "gm");
+	ev.have_source = 1;
+	put_detail(&ev, detail);
 	stamp_event(&ev, w);
 	emit_log(&ev);
 }
@@ -2192,6 +2295,60 @@ static void note_inventory(struct ecs_world *w, uint64_t actor, uint64_t entity,
 	n = snprintf(ev.new_value, sizeof ev.new_value, "%d", (int)new_qty);
 	if (n > 0 && (size_t)n < sizeof ev.new_value)
 		ev.have_new = 1;
+	if (why != NULL && strcmp(why, "pickup") == 0) {
+		ev.action_id = (uint16_t)PROTO_ACTION_PICKUP;
+		ev.have_action = 1;
+	} else if (why != NULL && strcmp(why, "drop") == 0) {
+		ev.action_id = (uint16_t)PROTO_ACTION_DROP;
+		ev.have_action = 1;
+	}
+	put_detail(&ev, why);
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+/* One economy row. entity_id is the body the resource leaves.
+ * target_id is the body that receives it. entity_kind is the
+ * resource. The meat's entity_created row stays a separate
+ * existence fact and is not this score.
+ */
+static void note_flow(struct ecs_world *w, uint64_t actor, uint16_t action, uint64_t source_body,
+		      uint64_t dest_body, uint32_t resource, int32_t amount, int32_t old_qty,
+		      int32_t new_qty, const char *why)
+{
+	struct sim_event ev;
+	int n;
+
+	bump_world(w);
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_INVENTORY_CHANGE;
+	if (actor != 0) {
+		ev.actor_id = actor;
+		ev.have_actor = 1;
+	}
+	ev.action_id = action;
+	ev.have_action = 1;
+	ev.entity_id = source_body;
+	ev.have_entity = source_body != 0;
+	if (dest_body != 0) {
+		ev.target_id = dest_body;
+		ev.have_target = 1;
+		put_target_kind(w, &ev, dest_body);
+	}
+	if (resource != 0) {
+		ev.entity_kind = resource;
+		ev.have_entity_kind = 1;
+	}
+	ev.amount = amount;
+	ev.have_amount = 1;
+	n = snprintf(ev.old_value, sizeof ev.old_value, "%d", (int)old_qty);
+	if (n > 0 && (size_t)n < sizeof ev.old_value)
+		ev.have_old = 1;
+	n = snprintf(ev.new_value, sizeof ev.new_value, "%d", (int)new_qty);
+	if (n > 0 && (size_t)n < sizeof ev.new_value)
+		ev.have_new = 1;
+	snprintf(ev.source, sizeof ev.source, "agent");
+	ev.have_source = 1;
 	put_detail(&ev, why);
 	stamp_event(&ev, w);
 	emit_log(&ev);
@@ -2232,6 +2389,104 @@ static void note_rebuilt(uint64_t tick, uint64_t generation, uint64_t world_vers
 	ev.generation = generation;
 	ev.world_version = world_version;
 	emit_log(&ev);
+}
+
+/* One row per caste and entity kind. A painted hall or carcass does
+ * not write one by itself. The row is the first published 9x9 in
+ * which a minded body of that caste can see the kind. Lost on
+ * process start. A full table stops new pairs rather than repeating.
+ */
+#define CONTACT_CAP 128u
+
+struct contact_pair {
+	uint32_t caste;
+	uint32_t kind;
+};
+
+static struct contact_pair contact_seen[CONTACT_CAP];
+static uint32_t contact_n;
+
+static void contact_clear(void)
+{
+	contact_n = 0;
+}
+
+static int contact_new(uint32_t caste, uint32_t kind)
+{
+	uint32_t i;
+
+	if (caste == 0 || kind == 0)
+		return 0;
+	for (i = 0; i < contact_n; i++) {
+		if (contact_seen[i].caste == caste && contact_seen[i].kind == kind)
+			return 0;
+	}
+	if (contact_n >= CONTACT_CAP)
+		return 0;
+	contact_seen[contact_n].caste = caste;
+	contact_seen[contact_n].kind = kind;
+	contact_n++;
+	return 1;
+}
+
+static int within_view(int32_t ax, int32_t ay, int32_t bx, int32_t by)
+{
+	int32_t dx = ax > bx ? ax - bx : bx - ax;
+	int32_t dy = ay > by ? ay - by : by - ay;
+
+	return dx <= (int32_t)PROTO_VIEW6_CENTER && dy <= (int32_t)PROTO_VIEW6_CENTER;
+}
+
+static void note_contact(struct ecs_world *w, uint32_t observer, uint32_t kind)
+{
+	struct sim_event ev;
+
+	if (!contact_new(w->caste_id[observer], kind))
+		return;
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_FIRST_CONTACT;
+	ev.actor_id = w->ident_actor[observer];
+	ev.have_actor = ev.actor_id != 0;
+	ev.entity_id = w->id[observer];
+	ev.have_entity = 1;
+	ev.caste_id = w->caste_id[observer];
+	ev.have_caste = 1;
+	ev.entity_kind = kind;
+	ev.have_entity_kind = 1;
+	ev.x = w->x[observer];
+	ev.y = w->y[observer];
+	ev.have_xy = 1;
+	snprintf(ev.source, sizeof ev.source, "world");
+	ev.have_source = 1;
+	put_detail(&ev, "contact");
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
+static void note_contacts(struct ecs_world *w)
+{
+	uint32_t i;
+
+	for (i = 0; i < w->n; i++) {
+		uint32_t who = w->dense[i];
+		uint32_t k;
+
+		if (!unit_body(w, who))
+			continue;
+		for (k = 0; k < w->n; k++) {
+			uint32_t other = w->dense[k];
+			uint32_t kind;
+
+			if ((w->mask[other] & (ECS_POS | ECS_KIND)) != (ECS_POS | ECS_KIND))
+				continue;
+			kind = w->kind[other];
+			if (kind == 0)
+				continue;
+			if (!within_view(w->x[who], w->y[who], w->x[other], w->y[other]))
+				continue;
+			note_contact(w, who, kind);
+		}
+	}
 }
 
 static const char *result_token(uint16_t code)
@@ -2498,7 +2753,8 @@ static void harvest_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	afford_touch();
 	bump_agent(w, who);
 	note_created(w, slot->actor_id, item_id, "harvest");
-	note_inventory(w, slot->actor_id, item_id, w->id[deer], old_qty, w->qty[deer], "harvest");
+	note_flow(w, slot->actor_id, (uint16_t)PROTO_ACTION_HARVEST, w->id[deer], w->id[who],
+		  RULESET6_KIND_MEAT, 1, old_qty, w->qty[deer], "harvest");
 	if (w->qty[deer] == 0)
 		destroy_tree(w, deer, slot->actor_id, "harvest");
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
@@ -2556,7 +2812,9 @@ static void deposit_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	store_touch();
 	afford_touch();
 	bump_agent(w, who);
-	note_inventory(w, slot->actor_id, item_id, w->id[hall], old_qty, w->qty[hall], "deposit");
+	note_flow(w, slot->actor_id, (uint16_t)PROTO_ACTION_DEPOSIT, w->id[who], w->id[hall],
+		  (w->mask[item] & ECS_KIND) ? w->kind[item] : 0, add, old_qty, w->qty[hall],
+		  "deposit");
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
 
@@ -2877,8 +3135,14 @@ static void kind_word(uint32_t kind, char *dst, size_t cap)
 		word = "hall";
 	else if (kind == RULESET6_KIND_PLAYER)
 		word = "player";
+	else if (kind == RULESET6_KIND_DEAD_PLAYER)
+		word = "dead-player";
 	else if (kind == RULESET6_KIND_UNIT)
 		word = "unit";
+	else if (kind == RULESET6_KIND_DEAD_UNIT)
+		word = "dead-unit";
+	else if (kind == RULESET6_KIND_DEER_LIVE)
+		word = "live-deer";
 	if (word != NULL)
 		snprintf(dst, cap, "%s", word);
 	else
@@ -3184,16 +3448,44 @@ static void destroy_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
 
-/* Game master. target_id is caste.id. reserved1 is the owner agent
- * account. The cell rule is the same one CREATE uses. This does not
- * read the database and it does not write caste or worker_slot.
+/* Last two resume-token bytes, little-endian. Length 2 is only
+ * the designation. A longer token keeps a client prefix in front.
  */
-static void spawnunit_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
-			     const struct proto_action *slot)
+static int token_designation(const struct proto_action *slot, uint16_t *kind)
+{
+	uint16_t n;
+	unsigned lo;
+	unsigned hi;
+
+	if (slot->token_len < 2 || slot->token_len > PROTO_RESUME_TOKEN_MAX)
+		return 0;
+	n = slot->token_len;
+	lo = slot->resume_token[n - 2u];
+	hi = slot->resume_token[n - 1u];
+	*kind = (uint16_t)(lo | (hi << 8));
+	return 1;
+}
+
+static int living_designation(uint16_t kind)
+{
+	return kind == (uint16_t)RULESET6_KIND_DEER_LIVE ||
+	       kind == (uint16_t)RULESET6_KIND_UNIT ||
+	       kind == (uint16_t)RULESET6_KIND_PLAYER;
+}
+
+/* Game master birth. target_id is caste.id. reserved1 is the owner
+ * agent account. The designation is the last two token bytes.
+ * Kind 30 is a minded body with a unit actor id, not a login.
+ * This does not read the database and it does not write caste or
+ * worker_slot.
+ */
+static void birth_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			 const struct proto_action *slot)
 {
 	uint32_t who;
 	uint32_t spawned;
 	uint16_t code;
+	uint16_t designation = 0;
 	uint32_t detail;
 	uint64_t id;
 	uint64_t actor;
@@ -3206,7 +3498,8 @@ static void spawnunit_action(struct ecs_world *w, struct proto_map6_chunk *chunk
 	}
 	owner = slot->reserved1;
 	if (!actor_gm(w, who) || slot->target_id == 0 || slot->target_id > 2147483647ull ||
-	    owner < PROTO_AGENT_ACTOR_BASE || owner >= PROTO_PLAYER_OBJECT_BASE) {
+	    owner < PROTO_AGENT_ACTOR_BASE || owner >= PROTO_PLAYER_OBJECT_BASE ||
+	    !token_designation(slot, &designation) || !living_designation(designation)) {
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
 		return;
 	}
@@ -3231,7 +3524,7 @@ static void spawnunit_action(struct ecs_world *w, struct proto_map6_chunk *chunk
 		return;
 	}
 	place(w, spawned, slot->x, slot->y);
-	ecs_set_kind(w, spawned, RULESET6_KIND_UNIT);
+	ecs_set_kind(w, spawned, designation);
 	w->health[spawned] = 100;
 	w->thirst[spawned] = 0;
 	w->hunger[spawned] = 0;
@@ -3242,9 +3535,102 @@ static void spawnunit_action(struct ecs_world *w, struct proto_map6_chunk *chunk
 	w->owner_account[spawned] = owner;
 	w->mask[spawned] |= ECS_VITALS | ECS_IDENTITY;
 	store_touch();
-	note_created(w, slot->actor_id, id, "spawnunit");
-	note_position(w, slot->actor_id, id, 0, 0, 0, slot->x, slot->y);
-	note_vitals(w, slot->actor_id, spawned);
+	note_life(w, (uint16_t)SIM_EVENT_BIRTH, actor, id, (uint32_t)slot->target_id, designation,
+		  slot->x, slot->y, 0, 0, "birth");
+	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+}
+
+static int corpse_kind(uint32_t kind, uint32_t *corpse, int *deer)
+{
+	if (kind == RULESET6_KIND_DEER_LIVE) {
+		*corpse = RULESET6_KIND_DEER;
+		*deer = 1;
+		return 1;
+	}
+	if (kind == RULESET6_KIND_UNIT) {
+		*corpse = RULESET6_KIND_DEAD_UNIT;
+		*deer = 0;
+		return 1;
+	}
+	if (kind == RULESET6_KIND_PLAYER) {
+		*corpse = RULESET6_KIND_DEAD_PLAYER;
+		*deer = 0;
+		return 1;
+	}
+	return 0;
+}
+
+static int mind_bound(const struct ecs_world *w, uint32_t slot)
+{
+	if ((w->mask[slot] & (ECS_VITALS | ECS_IDENTITY)) != (ECS_VITALS | ECS_IDENTITY))
+		return 0;
+	return w->ident_actor[slot] != 0;
+}
+
+/* Game master. One living body on the cell. The log row is written
+ * while the mind is still bound. Identity and vitals are then
+ * cleared. The object id, the cell, and the pack stay. The result
+ * target stays 0 so communication does not close a socket.
+ */
+static void death_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			 const struct proto_action *slot)
+{
+	uint32_t who;
+	uint32_t occ[4];
+	uint32_t n;
+	uint32_t body;
+	uint32_t kind;
+	uint32_t corpse = 0;
+	uint32_t caste;
+	uint64_t actor;
+	uint64_t id;
+	int deer = 0;
+
+	who = player_slot(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
+		return;
+	}
+	if (!actor_gm(w, who)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	n = ecs_at(w, slot->x, slot->y, occ, 4);
+	if (n == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0);
+		return;
+	}
+	if (n != 1) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	body = occ[0];
+	kind = (w->mask[body] & ECS_KIND) ? w->kind[body] : 0;
+	if (!corpse_kind(kind, &corpse, &deer) || !mind_bound(w, body)) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return;
+	}
+	actor = w->ident_actor[body];
+	id = w->id[body];
+	caste = w->caste_id[body];
+	w->health[body] = 0;
+	note_life(w, (uint16_t)SIM_EVENT_DEATH, actor, id, caste, corpse, w->x[body], w->y[body],
+		  deer, 5, "death");
+	w->mask[body] &= ~(ECS_VITALS | ECS_IDENTITY);
+	w->ident_kind[body] = 0;
+	w->ident_singleton[body] = 0;
+	w->ident_actor[body] = 0;
+	w->caste_len[body] = 0;
+	w->family_id[body] = 0;
+	w->caste_id[body] = 0;
+	memset(w->caste[body], 0, 32);
+	ecs_set_kind(w, body, corpse);
+	if (deer) {
+		ecs_set_qty(w, body, 5);
+		ecs_set_cap(w, body, 5);
+	}
+	store_touch();
+	afford_touch();
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
 
@@ -3298,6 +3684,41 @@ static void create_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
 
+/* The accepted command stays a separate row. This one is the edit:
+ * the cell, the old terrain, and the new terrain. Rank keeps it.
+ */
+static void note_terrain(struct ecs_world *w, const struct proto_action *slot, uint32_t old_terrain,
+			 uint32_t new_terrain)
+{
+	struct sim_event ev;
+	int n;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_COMMAND_ACCEPTED;
+	if (slot->actor_id != 0) {
+		ev.actor_id = slot->actor_id;
+		ev.have_actor = 1;
+	}
+	ev.action_id = (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
+	ev.have_action = 1;
+	ev.x = slot->x;
+	ev.y = slot->y;
+	ev.have_xy = 1;
+	ev.amount = (int32_t)new_terrain;
+	ev.have_amount = 1;
+	n = snprintf(ev.old_value, sizeof ev.old_value, "%u", old_terrain);
+	if (n > 0 && (size_t)n < sizeof ev.old_value)
+		ev.have_old = 1;
+	n = snprintf(ev.new_value, sizeof ev.new_value, "%u", new_terrain);
+	if (n > 0 && (size_t)n < sizeof ev.new_value)
+		ev.have_new = 1;
+	snprintf(ev.source, sizeof ev.source, "gm");
+	ev.have_source = 1;
+	put_detail(&ev, "terrain");
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
 static void terrain_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 			   const struct proto_action *slot)
 {
@@ -3322,11 +3743,14 @@ static void terrain_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 
 		if (idx < w->cell_count && cell->x == slot->x && cell->y == slot->y) {
 			if (cell->terrain_id != terrain) {
+				uint32_t old_terrain = cell->terrain_id;
+
 				cell->terrain_id = terrain;
 				cell->watermark = w->sim_tick;
 				bump_world(w);
 				store_touch();
 				afford_touch();
+				note_terrain(w, slot, old_terrain, terrain);
 			}
 			finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 			return;
@@ -4328,8 +4752,8 @@ static void ruleset6_apply(void *state, const struct proto_action *slot)
 	/* The rest of this tick stays closed after pause or while the
 	 * tick opened paused. Unpause clears the flag for the next
 	 * publish and leaves this batch unapplied. ENTER, LEAVE, the
-	 * trace commands, and a game master's kick, destroy, scan,
-	 * create, and modify-terrain still run.
+	 * trace commands, birth, claim, and a game master's kick,
+	 * destroy, death, scan, create, and modify-terrain still run.
 	 */
 	if (tick_blocked &&
 	    slot->action_id != (uint16_t)PROTO_ACTION_PAUSE &&
@@ -4368,7 +4792,9 @@ static void ruleset6_apply(void *state, const struct proto_action *slot)
 	else if (slot->action_id == PROTO_ACTION_CREATE)
 		create_action(rs6, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_SPAWNUNIT)
-		spawnunit_action(rs6, chunk, slot);
+		birth_action(rs6, chunk, slot);
+	else if (slot->action_id == PROTO_ACTION_DEATH)
+		death_action(rs6, chunk, slot);
 	else if (slot->action_id == PROTO_ACTION_CLAIM)
 		claim_action(rs6, slot);
 	else if (slot->action_id == PROTO_ACTION_MODIFY_TERRAIN)
@@ -4792,6 +5218,7 @@ static int publish_loaded(struct ecs_world *w, void **state, uint64_t *nbytes)
 	paused = 0;
 	tick_blocked = 0;
 	tick_latched = 0;
+	contact_clear();
 	shadow.have = 0;
 	publish_force_full = 0;
 	afford_rebuild(w);
@@ -5341,6 +5768,90 @@ int ruleset6_test_capability(void *image, uint64_t actor, const char *text, uint
 		return 0;
 	}
 	return -1;
+}
+
+int ruleset6_test_gm(int32_t x, int32_t y, uint64_t account)
+{
+	uint32_t slot;
+	uint64_t id;
+
+	if (rs6 == NULL || account == 0 || account >= PROTO_PLAYER_OBJECT_BASE)
+		return -1;
+	if (player_slot(rs6, account) != ECS_NONE)
+		return 0;
+	id = PROTO_PLAYER_OBJECT_BASE + account;
+	slot = ecs_spawn(rs6, id);
+	if (slot == ECS_NONE)
+		return -1;
+	if (ecs_set_player(rs6, slot, account) != 0) {
+		destroy_slot(rs6, slot);
+		return -1;
+	}
+	place(rs6, slot, x, y);
+	ecs_set_kind(rs6, slot, RULESET6_KIND_PLAYER);
+	rs6->health[slot] = 100;
+	rs6->ident_kind[slot] = (uint8_t)PROTO_IDENTITY_PLAYER;
+	rs6->ident_actor[slot] = account;
+	rs6->mask[slot] |= ECS_VITALS | ECS_IDENTITY;
+	rs6->gm[slot] = 1;
+	return 0;
+}
+
+int ruleset6_test_body(uint64_t object_id, uint32_t *kind, uint64_t *actor, uint32_t *caste,
+		       uint32_t *inv_n, int32_t *qty, int *minded)
+{
+	uint32_t slot;
+
+	if (rs6 == NULL || kind == NULL || actor == NULL || caste == NULL || inv_n == NULL ||
+	    qty == NULL || minded == NULL)
+		return -1;
+	slot = ecs_find(rs6, object_id);
+	if (slot == ECS_NONE)
+		return -1;
+	*kind = (rs6->mask[slot] & ECS_KIND) ? rs6->kind[slot] : 0;
+	*actor = rs6->ident_actor[slot];
+	*caste = rs6->caste_id[slot];
+	*inv_n = rs6->inv_n[slot];
+	if ((rs6->mask[slot] & ECS_QTY) != 0)
+		*qty = rs6->qty[slot];
+	else
+		*qty = INT32_MIN;
+	*minded = (rs6->mask[slot] & (ECS_VITALS | ECS_IDENTITY)) == (ECS_VITALS | ECS_IDENTITY);
+	return 0;
+}
+
+int ruleset6_test_events_clear(void)
+{
+	test_event_n = 0;
+	return 0;
+}
+
+int ruleset6_test_event_n(uint32_t *out)
+{
+	if (out == NULL)
+		return -1;
+	*out = test_event_n;
+	return 0;
+}
+
+int ruleset6_test_event(uint32_t index, struct sim_event *out)
+{
+	if (out == NULL || index >= test_event_n)
+		return -1;
+	*out = test_events[index];
+	return 0;
+}
+
+int ruleset6_test_last_result(uint16_t *code, uint64_t *target)
+{
+	struct proto_map5_result *row;
+
+	if (rs6 == NULL || code == NULL || target == NULL || rs6->result_n == 0)
+		return -1;
+	row = &rs6->results[rs6->result_n - 1u];
+	*code = row->result_code;
+	*target = row->target_id;
+	return 0;
 }
 #endif
 

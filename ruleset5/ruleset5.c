@@ -2036,18 +2036,15 @@ static void project(struct ecs_world *w, struct proto_map_chunk *chunk)
 static void push_result(struct ecs_world *w, const struct proto_action *slot,
 			uint16_t code, uint32_t detail);
 
+/* The ruleset reports the fact. Rank and the history cutoff are
+ * the simulation's. A zero rank is not a fact.
+ */
 static void emit_log(struct sim_event *ev)
 {
-	int rank;
-
 	if (ev == NULL || log_fn == NULL)
 		return;
-	rank = sim_event_rank(ev->kind);
-	if (rank <= 0)
+	if (sim_event_rank(ev) <= 0)
 		return;
-	if (rank >= 3 && !trace_config)
-		return;
-	ev->rank = (uint8_t)rank;
 	log_fn(ev);
 }
 
