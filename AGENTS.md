@@ -1,13 +1,12 @@
 ## Project instructions
 
 - Server rulesets. Plain C. Static libraries linked into simulation and communication. Client presentation and agent readout are other repositories.
-- `ruleset6/` is the live ruleset. `ruleset6.c` is the policy. `ecs.h` is private to that directory and is included only by `ruleset6.c`. The export is `sim_ruleset6_export`, declared in `protocol/rulesets/ruleset6.h`. The archive is `build/libruleset6.a`. Its compile line uses `-Iruleset6` so this `ecs.h` is the one that is included.
-- `ruleset5/` is deprecated. It still builds `libruleset5.a`. Do not add behavior there. `ruleset6` does not include a ruleset5 header. Do not delete this directory unless asked.
+- `ruleset6/` is the only ruleset this repository builds. `ruleset6.c` is the policy. `ecs.h` is private to that directory and is included only by `ruleset6.c`. The export is `sim_ruleset6_export`, declared in `protocol/rulesets/ruleset6.h`. The archive is `build/libruleset6.a`. Its compile line uses `-Iruleset6` so this `ecs.h` is the one that is included. A later ruleset is another directory and another archive.
 - `include/sim_event.h` is the shared log record. A geometric type that stays on the world thread belongs in `include/`. A field that crosses a process belongs in protocol.
 - The hook table is `protocol/rulesets/ruleset_contract.h`. This repository implements `load`, `apply`, `legal_actions`, and `save`. It does not redefine that struct.
 - Kinds are the macros in `protocol/rulesets/ruleset6.h`. Action ids are `protocol/queue/queue.h`. This repository does not define a second set of numbers. The actions this map offers are `afford_regs[]` in `ruleset6/ruleset6.c`. A new action is a row there. The collectors stay in the `.c` file.
 - `docs/architecture/ruleset6.md` and `docs/architecture/map6.md` bind load, save, and the viewport. `docs/architecture/perception.md` names client presentation and agent readout. Those caches are not this library. Belief maps and the message process are outside this library. The ruleset supplies the authoritative world.
-- `build/` is compiler output. `make test` builds and runs `ruleset6/ruleset6_test.c` and `ruleset5/ruleset5_test.c`.
+- `build/` is compiler output. `make test` builds and runs `ruleset6/ruleset6_test.c`.
 
 ## Branch rules
 

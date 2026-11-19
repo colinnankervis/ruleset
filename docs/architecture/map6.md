@@ -17,7 +17,7 @@ The value `objects` is not accepted. Belief-map files are not this library. Comm
 
 ## Still in the records
 
-`family_id` remains on the identity record. Ruleset 5 writes it 0. It is not a family, and this library does not keep a family store. Do not strip the field in a Ruleset 5 edit. Do not add behavior to `ruleset5/`.
+`family_id` remains on the identity record. It is not a family, and this library does not keep a family store.
 
 ## Out of scope
 

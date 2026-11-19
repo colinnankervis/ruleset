@@ -46,4 +46,4 @@ The ruleset reports the fact and returns. Rank and the history cutoff live in th
 
 Belief maps and the message process are outside this library.
 
-Ruleset 5 remains in `ruleset5/` and is not the live store. Its file is STR5, a 10×10 MAP5 world. Do not add behavior there, and do not delete it unless asked.
+Ruleset 6 is the only store and the floor. The file is one STR6. A later ruleset is another archive and another export.

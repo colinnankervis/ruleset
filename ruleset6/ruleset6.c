@@ -3,7 +3,8 @@
  *
  * The map path is one STR6 file. Its cells section is MAP6
  * version 1 and its entity section is OBJ6 version 1.
- * Component records match OBJ5. world_gen is copied from the
+ * Component records are the OBJ6 prefix and PROTO_COMP_* types.
+ * world_gen is copied from the
  * cells header and is not changed. A cell write stores the
  * current sim_tick in that cell's watermark. The published
  * image is the whole world. Communication extracts the 9 by 9.
@@ -31,7 +32,7 @@
 #define RULESET6_ITEM_BASE 1000ull
 
 static struct ecs_world *rs6;
-static struct proto_map5_affords afford_map;
+static struct proto_map6_affords afford_map;
 static int afford_dirty;
 static int persist_on;
 static int store_dirty;
@@ -48,7 +49,7 @@ static int paused;
 static int tick_blocked;
 static int tick_latched;
 static uint64_t tick_world;
-static uint32_t afford_actor_limit = PROTO_MAP5_AFFORD_ACTORS;
+static uint32_t afford_actor_limit = PROTO_MAP6_AFFORD_ACTORS;
 static struct proto_enter enter_annex;
 static int enter_annex_set;
 static struct proto_scan_text scan_note;
@@ -357,7 +358,7 @@ static int apply_comp(struct ecs_world *w, uint32_t slot, uint16_t type,
 		if (sz < 2)
 			return -1;
 		len = rd_u16(payload);
-		if ((size_t)len + 2u > sz || len > PROTO_MAP5_NAME_MAX)
+		if ((size_t)len + 2u > sz || len > PROTO_MAP6_NAME_MAX)
 			return -1;
 		ecs_set_name(w, slot, (const char *)(payload + 2), len);
 		return 0;
@@ -461,11 +462,11 @@ static int parse_obj6(struct ecs_world *w, const unsigned char *bytes, size_t n)
 		uint16_t i;
 		uint32_t slot;
 
-		if (off + PROTO_OBJ5_ENTITY_BYTES > n)
+		if (off + PROTO_OBJ6_ENTITY_BYTES > n)
 			return -1;
 		id = rd_u64(bytes + off);
 		comps = rd_u16(bytes + off + 8);
-		off += PROTO_OBJ5_ENTITY_BYTES;
+		off += PROTO_OBJ6_ENTITY_BYTES;
 		slot = ecs_spawn(w, id);
 		if (slot == ECS_NONE)
 			return -1;
@@ -576,7 +577,7 @@ static void collect_step(const struct ecs_world *w, uint32_t self, int32_t dx, i
 	uint16_t code;
 	uint32_t detail;
 
-	if (*n >= PROTO_MAP5_AFFORD_TARGETS || (w->mask[self] & ECS_POS) == 0)
+	if (*n >= PROTO_MAP6_AFFORD_TARGETS || (w->mask[self] & ECS_POS) == 0)
 		return;
 	step.entity_id = 0;
 	step.x = w->x[self] + dx;
@@ -786,7 +787,7 @@ static void collect_matches(const struct ecs_world *w, uint32_t self,
 		uint16_t code;
 		struct proto_afford_target tg;
 
-		if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+		if (*n >= PROTO_MAP6_AFFORD_TARGETS)
 			return;
 		if (!ok(w, self, slot, &code))
 			continue;
@@ -822,7 +823,7 @@ static void collect_deposit(const struct ecs_world *w, uint32_t self,
 		uint32_t item;
 		struct proto_afford_target tg;
 
-		if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+		if (*n >= PROTO_MAP6_AFFORD_TARGETS)
 			return;
 		item = ecs_find(w, id);
 		if (item == ECS_NONE)
@@ -855,7 +856,7 @@ static int item_kind(const struct ecs_world *w, uint32_t slot)
 static void add_target(struct proto_afford_target *out, uint32_t *n, uint64_t entity, int32_t x,
 		       int32_t y)
 {
-	if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+	if (*n >= PROTO_MAP6_AFFORD_TARGETS)
 		return;
 	out[*n].entity_id = entity;
 	out[*n].x = x;
@@ -955,7 +956,7 @@ static void collect_pickup(const struct ecs_world *w, uint32_t self,
 	for (i = 0; i < w->n; i++) {
 		uint32_t slot = w->dense[i];
 
-		if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+		if (*n >= PROTO_MAP6_AFFORD_TARGETS)
 			return;
 		if (slot == self || (w->mask[slot] & ECS_POS) == 0 || !item_kind(w, slot))
 			continue;
@@ -980,7 +981,7 @@ static void collect_drop(const struct ecs_world *w, uint32_t self, struct proto_
 		uint64_t id = w->inv[self][i];
 		uint32_t item = ecs_find(w, id);
 
-		if (*n >= PROTO_MAP5_AFFORD_TARGETS)
+		if (*n >= PROTO_MAP6_AFFORD_TARGETS)
 			return;
 		if (item == ECS_NONE || !item_kind(w, item))
 			continue;
@@ -1046,7 +1047,7 @@ static int unit_body(const struct ecs_world *w, uint32_t slot)
 
 static void afford_one(struct ecs_world *w, uint32_t slot, uint64_t actor_id, int unit)
 {
-	struct proto_map5_afford_actor *actor;
+	struct proto_map6_afford_actor *actor;
 	uint32_t r;
 
 	if (afford_map.actor_count >= afford_actor_limit)
@@ -1055,12 +1056,12 @@ static void afford_one(struct ecs_world *w, uint32_t slot, uint64_t actor_id, in
 	memset(actor, 0, sizeof *actor);
 	actor->actor_id = actor_id;
 	for (r = 0; r < (uint32_t)(sizeof afford_regs / sizeof afford_regs[0]); r++) {
-		struct proto_map5_afford_action *act;
+		struct proto_map6_afford_action *act;
 		uint32_t n = 0;
 
 		if (unit && !unit_action(afford_regs[r].action_id))
 			continue;
-		if (actor->action_count >= PROTO_MAP5_AFFORD_ACTIONS)
+		if (actor->action_count >= PROTO_MAP6_AFFORD_ACTIONS)
 			break;
 		if (paused &&
 		    afford_regs[r].action_id != (uint16_t)PROTO_ACTION_UNPAUSE &&
@@ -1114,19 +1115,19 @@ static int afford_listed(uint64_t actor_id, uint16_t action_id, uint64_t entity,
 {
 	uint32_t a;
 
-	for (a = 0; a < afford_map.actor_count && a < PROTO_MAP5_AFFORD_ACTORS; a++) {
-		const struct proto_map5_afford_actor *actor = &afford_map.actors[a];
+	for (a = 0; a < afford_map.actor_count && a < PROTO_MAP6_AFFORD_ACTORS; a++) {
+		const struct proto_map6_afford_actor *actor = &afford_map.actors[a];
 		uint32_t i;
 
 		if (actor->actor_id != actor_id)
 			continue;
-		for (i = 0; i < actor->action_count && i < PROTO_MAP5_AFFORD_ACTIONS; i++) {
-			const struct proto_map5_afford_action *act = &actor->actions[i];
+		for (i = 0; i < actor->action_count && i < PROTO_MAP6_AFFORD_ACTIONS; i++) {
+			const struct proto_map6_afford_action *act = &actor->actions[i];
 			uint32_t t;
 
 			if (act->action_id != action_id)
 				continue;
-			for (t = 0; t < act->target_count && t < PROTO_MAP5_AFFORD_TARGETS; t++) {
+			for (t = 0; t < act->target_count && t < PROTO_MAP6_AFFORD_TARGETS; t++) {
 				const struct proto_afford_target *tg = &act->targets[t];
 
 				if (tg->entity_id == entity && tg->x == x && tg->y == y)
@@ -1146,19 +1147,19 @@ static int afford_has(uint64_t actor_id, uint16_t action_id, uint64_t entity)
 
 	if (entity == 0)
 		return 0;
-	for (a = 0; a < afford_map.actor_count && a < PROTO_MAP5_AFFORD_ACTORS; a++) {
-		const struct proto_map5_afford_actor *actor = &afford_map.actors[a];
+	for (a = 0; a < afford_map.actor_count && a < PROTO_MAP6_AFFORD_ACTORS; a++) {
+		const struct proto_map6_afford_actor *actor = &afford_map.actors[a];
 		uint32_t i;
 
 		if (actor->actor_id != actor_id)
 			continue;
-		for (i = 0; i < actor->action_count && i < PROTO_MAP5_AFFORD_ACTIONS; i++) {
-			const struct proto_map5_afford_action *act = &actor->actions[i];
+		for (i = 0; i < actor->action_count && i < PROTO_MAP6_AFFORD_ACTIONS; i++) {
+			const struct proto_map6_afford_action *act = &actor->actions[i];
 			uint32_t t;
 
 			if (act->action_id != action_id)
 				continue;
-			for (t = 0; t < act->target_count && t < PROTO_MAP5_AFFORD_TARGETS; t++) {
+			for (t = 0; t < act->target_count && t < PROTO_MAP6_AFFORD_TARGETS; t++) {
 				if (act->targets[t].entity_id == entity)
 					return 1;
 			}
@@ -1167,14 +1168,14 @@ static int afford_has(uint64_t actor_id, uint16_t action_id, uint64_t entity)
 	return 0;
 }
 
-static struct proto_map5_tail *tail_of(struct proto_map6_chunk *chunk)
+static struct proto_map6_tail *tail_of(struct proto_map6_chunk *chunk)
 {
 	unsigned char *base = (unsigned char *)chunk;
 	size_t off = sizeof *chunk +
 		     (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
-		     (size_t)PROTO_MAP5_OBJECT_CAP * sizeof(struct proto_map_object);
+		     (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object);
 
-	return (struct proto_map5_tail *)(base + off);
+	return (struct proto_map6_tail *)(base + off);
 }
 
 /* Last published live prefixes. The first project of a world is a
@@ -1185,28 +1186,28 @@ struct publish_shadow {
 	uint32_t cell_count;
 	uint32_t object_count;
 	struct proto_map6_cell cells[PROTO_MAP6_CELL_CAP];
-	struct proto_map_object objects[PROTO_MAP5_OBJECT_CAP];
-	uint16_t name_len[PROTO_MAP5_OBJECT_CAP];
-	char name[PROTO_MAP5_OBJECT_CAP][PROTO_MAP5_NAME_MAX];
-	struct proto_map5_affords affords;
-	struct proto_map5_cargos cargos;
+	struct proto_map_object objects[PROTO_MAP6_OBJECT_CAP];
+	uint16_t name_len[PROTO_MAP6_OBJECT_CAP];
+	char name[PROTO_MAP6_OBJECT_CAP][PROTO_MAP6_NAME_MAX];
+	struct proto_map6_affords affords;
+	struct proto_map6_cargos cargos;
 };
 
 static struct publish_shadow shadow;
 static int publish_force_full;
 static uint8_t delta_ops[PROTO_DELTA_MAX];
 
-static struct proto_map5_publish *publish_block(struct proto_map6_chunk *chunk)
+static struct proto_map6_publish *publish_block(struct proto_map6_chunk *chunk)
 {
-	struct proto_map5_tail *tail = tail_of(chunk);
-	struct proto_map5_pub *pubs = (struct proto_map5_pub *)(tail + 1);
-	struct proto_map5_result *results =
-		(struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
-	struct proto_map5_affords *affords =
-		(struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
-	struct proto_map5_cargos *cargos = (struct proto_map5_cargos *)(affords + 1);
+	struct proto_map6_tail *tail = tail_of(chunk);
+	struct proto_map6_pub *pubs = (struct proto_map6_pub *)(tail + 1);
+	struct proto_map6_result *results =
+		(struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	struct proto_map6_affords *affords =
+		(struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
+	struct proto_map6_cargos *cargos = (struct proto_map6_cargos *)(affords + 1);
 
-	return (struct proto_map5_publish *)(cargos + 1);
+	return (struct proto_map6_publish *)(cargos + 1);
 }
 
 static uint32_t name_pad(uint16_t len)
@@ -1237,13 +1238,13 @@ static int emit_op(uint32_t *used, uint32_t *count, uint16_t code, const void *b
 static int emit_object(uint32_t *used, uint32_t *count, uint16_t code,
 		       const struct proto_map_object *obj, uint16_t name_len, const char *name)
 {
-	uint8_t body[sizeof(struct proto_map_object) + 4u + PROTO_MAP5_NAME_MAX + 3u];
+	uint8_t body[sizeof(struct proto_map_object) + 4u + PROTO_MAP6_NAME_MAX + 3u];
 	uint16_t reserved = 0;
 	uint32_t pad;
 	uint32_t n;
 
-	if (name_len > PROTO_MAP5_NAME_MAX)
-		name_len = (uint16_t)PROTO_MAP5_NAME_MAX;
+	if (name_len > PROTO_MAP6_NAME_MAX)
+		name_len = (uint16_t)PROTO_MAP6_NAME_MAX;
 	pad = name_pad(name_len);
 	n = (uint32_t)sizeof *obj + 4u + name_len + pad;
 	if (n > sizeof body)
@@ -1261,7 +1262,7 @@ static int emit_afford(uint32_t *used, uint32_t *count, uint16_t code, uint64_t 
 		       uint16_t action, uint16_t target_count,
 		       const struct proto_afford_target *targets)
 {
-	uint8_t body[16u + PROTO_MAP5_AFFORD_TARGETS * sizeof(struct proto_afford_target)];
+	uint8_t body[16u + PROTO_MAP6_AFFORD_TARGETS * sizeof(struct proto_afford_target)];
 	struct proto_delta_afford {
 		uint64_t actor_id;
 		uint16_t action_id;
@@ -1270,7 +1271,7 @@ static int emit_afford(uint32_t *used, uint32_t *count, uint16_t code, uint64_t 
 	} hdr;
 	uint32_t n;
 
-	if (target_count > PROTO_MAP5_AFFORD_TARGETS)
+	if (target_count > PROTO_MAP6_AFFORD_TARGETS)
 		return -1;
 	memset(&hdr, 0, sizeof hdr);
 	hdr.actor_id = actor;
@@ -1306,9 +1307,9 @@ static int emit_afford_remove(uint32_t *used, uint32_t *count, uint64_t actor, u
  * padding from the C struct.
  */
 static int emit_cargo(uint32_t *used, uint32_t *count, uint16_t code, uint64_t account,
-		      const struct proto_map5_cargo_item *item)
+		      const struct proto_map6_cargo_item *item)
 {
-	uint8_t body[28u + PROTO_MAP5_NAME_MAX + 3u];
+	uint8_t body[28u + PROTO_MAP6_NAME_MAX + 3u];
 	uint16_t name_len;
 	uint16_t reserved = 0;
 	uint32_t designation;
@@ -1318,8 +1319,8 @@ static int emit_cargo(uint32_t *used, uint32_t *count, uint16_t code, uint64_t a
 	uint32_t n;
 
 	name_len = item->name_len;
-	if (name_len > PROTO_MAP5_NAME_MAX)
-		name_len = (uint16_t)PROTO_MAP5_NAME_MAX;
+	if (name_len > PROTO_MAP6_NAME_MAX)
+		name_len = (uint16_t)PROTO_MAP6_NAME_MAX;
 	pad = name_pad(name_len);
 	n = 28u + name_len + pad;
 	if (n > sizeof body)
@@ -1352,27 +1353,27 @@ static int emit_cargo_remove(uint32_t *used, uint32_t *count, uint64_t account, 
 		       (uint32_t)sizeof body);
 }
 
-static const struct proto_map5_affords *affords_of(const struct proto_map6_chunk *chunk)
+static const struct proto_map6_affords *affords_of(const struct proto_map6_chunk *chunk)
 {
-	const struct proto_map5_tail *tail = tail_of((struct proto_map6_chunk *)chunk);
-	const struct proto_map5_pub *pubs = (const struct proto_map5_pub *)(tail + 1);
-	const struct proto_map5_result *results =
-		(const struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	const struct proto_map6_tail *tail = tail_of((struct proto_map6_chunk *)chunk);
+	const struct proto_map6_pub *pubs = (const struct proto_map6_pub *)(tail + 1);
+	const struct proto_map6_result *results =
+		(const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
 
-	return (const struct proto_map5_affords *)(results + PROTO_MAP5_RESULT_CAP);
+	return (const struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
 }
 
-static const struct proto_map5_cargos *cargos_of(const struct proto_map6_chunk *chunk)
+static const struct proto_map6_cargos *cargos_of(const struct proto_map6_chunk *chunk)
 {
-	return (const struct proto_map5_cargos *)(affords_of(chunk) + 1);
+	return (const struct proto_map6_cargos *)(affords_of(chunk) + 1);
 }
 
 static size_t full_estimate(const struct proto_map6_chunk *chunk)
 {
-	const struct proto_map5_tail *tail = tail_of((struct proto_map6_chunk *)chunk);
-	const struct proto_map5_pub *pubs = (const struct proto_map5_pub *)(tail + 1);
-	const struct proto_map5_affords *affords = affords_of(chunk);
-	const struct proto_map5_cargos *cargos = cargos_of(chunk);
+	const struct proto_map6_tail *tail = tail_of((struct proto_map6_chunk *)chunk);
+	const struct proto_map6_pub *pubs = (const struct proto_map6_pub *)(tail + 1);
+	const struct proto_map6_affords *affords = affords_of(chunk);
+	const struct proto_map6_cargos *cargos = cargos_of(chunk);
 	size_t est = sizeof(struct proto_view_snapshot);
 	size_t cargo_best = sizeof(struct proto_view_cargo);
 	uint32_t i;
@@ -1380,44 +1381,44 @@ static size_t full_estimate(const struct proto_map6_chunk *chunk)
 	est += (size_t)chunk->cell_count * sizeof(struct proto_map6_cell);
 	est += (size_t)chunk->object_count * sizeof(struct proto_map_object);
 	est += sizeof(struct proto_view_names);
-	for (i = 0; i < tail->pub_count && i < PROTO_MAP5_OBJECT_CAP; i++) {
+	for (i = 0; i < tail->pub_count && i < PROTO_MAP6_OBJECT_CAP; i++) {
 		uint16_t len = pubs[i].name_len;
 
-		if (len == 0 || len > PROTO_MAP5_NAME_MAX)
+		if (len == 0 || len > PROTO_MAP6_NAME_MAX)
 			continue;
 		est += sizeof(struct proto_view_name) + len + name_pad(len);
 	}
 	est += sizeof(struct proto_view_affords);
-	for (i = 0; i < affords->actor_count && i < PROTO_MAP5_AFFORD_ACTORS; i++) {
-		const struct proto_map5_afford_actor *actor = &affords->actors[i];
+	for (i = 0; i < affords->actor_count && i < PROTO_MAP6_AFFORD_ACTORS; i++) {
+		const struct proto_map6_afford_actor *actor = &affords->actors[i];
 		uint32_t a;
 		uint32_t n = actor->action_count;
 
 		est += sizeof(struct proto_view_afford_actor);
-		if (n > PROTO_MAP5_AFFORD_ACTIONS)
-			n = PROTO_MAP5_AFFORD_ACTIONS;
+		if (n > PROTO_MAP6_AFFORD_ACTIONS)
+			n = PROTO_MAP6_AFFORD_ACTIONS;
 		for (a = 0; a < n; a++) {
 			uint16_t targets = actor->actions[a].target_count;
 
-			if (targets > PROTO_MAP5_AFFORD_TARGETS)
-				targets = PROTO_MAP5_AFFORD_TARGETS;
+			if (targets > PROTO_MAP6_AFFORD_TARGETS)
+				targets = PROTO_MAP6_AFFORD_TARGETS;
 			est += sizeof(struct proto_view_afford_action) +
 			       (size_t)targets * sizeof(struct proto_afford_target);
 		}
 	}
-	for (i = 0; i < cargos->pack_count && i < PROTO_MAP5_CARGO_PACKS; i++) {
-		const struct proto_map5_cargo_pack *pack = &cargos->packs[i];
+	for (i = 0; i < cargos->pack_count && i < PROTO_MAP6_CARGO_PACKS; i++) {
+		const struct proto_map6_cargo_pack *pack = &cargos->packs[i];
 		size_t one = sizeof(struct proto_view_cargo);
 		uint32_t k;
 		uint32_t n = pack->count;
 
-		if (n > PROTO_MAP5_CARGO_CAP)
-			n = PROTO_MAP5_CARGO_CAP;
+		if (n > PROTO_MAP6_CARGO_CAP)
+			n = PROTO_MAP6_CARGO_CAP;
 		for (k = 0; k < n; k++) {
 			uint16_t len = pack->items[k].name_len;
 
-			if (len > PROTO_MAP5_NAME_MAX)
-				len = (uint16_t)PROTO_MAP5_NAME_MAX;
+			if (len > PROTO_MAP6_NAME_MAX)
+				len = (uint16_t)PROTO_MAP6_NAME_MAX;
 			one += sizeof(struct proto_view_cargo_item) + len + name_pad(len);
 		}
 		if (one > cargo_best)
@@ -1430,10 +1431,10 @@ static size_t full_estimate(const struct proto_map6_chunk *chunk)
 
 static int names_equal(uint16_t alen, const char *a, uint16_t blen, const char *b)
 {
-	if (alen > PROTO_MAP5_NAME_MAX)
-		alen = (uint16_t)PROTO_MAP5_NAME_MAX;
-	if (blen > PROTO_MAP5_NAME_MAX)
-		blen = (uint16_t)PROTO_MAP5_NAME_MAX;
+	if (alen > PROTO_MAP6_NAME_MAX)
+		alen = (uint16_t)PROTO_MAP6_NAME_MAX;
+	if (blen > PROTO_MAP6_NAME_MAX)
+		blen = (uint16_t)PROTO_MAP6_NAME_MAX;
 	if (alen != blen)
 		return 0;
 	if (alen == 0)
@@ -1445,7 +1446,7 @@ static int find_id(const struct proto_map_object *objs, uint32_t n, uint64_t id)
 {
 	uint32_t i;
 
-	for (i = 0; i < n && i < PROTO_MAP5_OBJECT_CAP; i++) {
+	for (i = 0; i < n && i < PROTO_MAP6_OBJECT_CAP; i++) {
 		if (objs[i].object_id == id)
 			return (int)i;
 	}
@@ -1459,13 +1460,13 @@ static int diff_objects(const struct proto_map6_chunk *chunk, uint32_t *used, ui
 	const struct proto_map_object *objects =
 		(const struct proto_map_object *)((const unsigned char *)cells +
 						  (size_t)chunk->cell_count * sizeof *cells);
-	const struct proto_map5_tail *tail = tail_of((struct proto_map6_chunk *)chunk);
-	const struct proto_map5_pub *pubs = (const struct proto_map5_pub *)(tail + 1);
-	uint8_t seen[PROTO_MAP5_OBJECT_CAP];
+	const struct proto_map6_tail *tail = tail_of((struct proto_map6_chunk *)chunk);
+	const struct proto_map6_pub *pubs = (const struct proto_map6_pub *)(tail + 1);
+	uint8_t seen[PROTO_MAP6_OBJECT_CAP];
 	uint32_t i;
 	uint32_t n = chunk->object_count;
 
-	if (n > PROTO_MAP5_OBJECT_CAP)
+	if (n > PROTO_MAP6_OBJECT_CAP)
 		return -1;
 	memset(seen, 0, sizeof seen);
 	for (i = 0; i < n; i++) {
@@ -1473,7 +1474,7 @@ static int diff_objects(const struct proto_map6_chunk *chunk, uint32_t *used, ui
 		uint16_t name_len = 0;
 		const char *name = NULL;
 
-		if (i < tail->pub_count && i < PROTO_MAP5_OBJECT_CAP) {
+		if (i < tail->pub_count && i < PROTO_MAP6_OBJECT_CAP) {
 			name_len = pubs[i].name_len;
 			name = pubs[i].name;
 		}
@@ -1491,7 +1492,7 @@ static int diff_objects(const struct proto_map6_chunk *chunk, uint32_t *used, ui
 				name_len, name) != 0)
 			return -1;
 	}
-	for (i = 0; i < shadow.object_count && i < PROTO_MAP5_OBJECT_CAP; i++) {
+	for (i = 0; i < shadow.object_count && i < PROTO_MAP6_OBJECT_CAP; i++) {
 		struct proto_delta_id {
 			uint64_t object_id;
 		} body;
@@ -1506,14 +1507,14 @@ static int diff_objects(const struct proto_map6_chunk *chunk, uint32_t *used, ui
 	return 0;
 }
 
-static const struct proto_map5_afford_actor *find_actor(const struct proto_map5_affords *map,
+static const struct proto_map6_afford_actor *find_actor(const struct proto_map6_affords *map,
 							uint64_t actor_id)
 {
 	uint32_t i;
 	uint32_t n = map->actor_count;
 
-	if (n > PROTO_MAP5_AFFORD_ACTORS)
-		n = PROTO_MAP5_AFFORD_ACTORS;
+	if (n > PROTO_MAP6_AFFORD_ACTORS)
+		n = PROTO_MAP6_AFFORD_ACTORS;
 	for (i = 0; i < n; i++) {
 		if (map->actors[i].actor_id == actor_id)
 			return &map->actors[i];
@@ -1521,13 +1522,13 @@ static const struct proto_map5_afford_actor *find_actor(const struct proto_map5_
 	return NULL;
 }
 
-static int find_action(const struct proto_map5_afford_actor *actor, uint16_t action_id)
+static int find_action(const struct proto_map6_afford_actor *actor, uint16_t action_id)
 {
 	uint32_t i;
 	uint32_t n = actor->action_count;
 
-	if (n > PROTO_MAP5_AFFORD_ACTIONS)
-		n = PROTO_MAP5_AFFORD_ACTIONS;
+	if (n > PROTO_MAP6_AFFORD_ACTIONS)
+		n = PROTO_MAP6_AFFORD_ACTIONS;
 	for (i = 0; i < n; i++) {
 		if (actor->actions[i].action_id == action_id)
 			return (int)i;
@@ -1535,14 +1536,14 @@ static int find_action(const struct proto_map5_afford_actor *actor, uint16_t act
 	return -1;
 }
 
-static int actions_equal(const struct proto_map5_afford_action *a,
-			 const struct proto_map5_afford_action *b)
+static int actions_equal(const struct proto_map6_afford_action *a,
+			 const struct proto_map6_afford_action *b)
 {
 	uint16_t n = a->target_count;
 
 	if (a->action_id != b->action_id || n != b->target_count)
 		return 0;
-	if (n > PROTO_MAP5_AFFORD_TARGETS)
+	if (n > PROTO_MAP6_AFFORD_TARGETS)
 		return 0;
 	if (n == 0)
 		return 1;
@@ -1550,13 +1551,13 @@ static int actions_equal(const struct proto_map5_afford_action *a,
 }
 
 static int emit_actor_removes(uint32_t *used, uint32_t *count,
-			      const struct proto_map5_afford_actor *actor)
+			      const struct proto_map6_afford_actor *actor)
 {
 	uint32_t i;
 	uint32_t n = actor->action_count;
 
-	if (n > PROTO_MAP5_AFFORD_ACTIONS)
-		n = PROTO_MAP5_AFFORD_ACTIONS;
+	if (n > PROTO_MAP6_AFFORD_ACTIONS)
+		n = PROTO_MAP6_AFFORD_ACTIONS;
 	for (i = 0; i < n; i++) {
 		if (emit_afford_remove(used, count, actor->actor_id,
 				       actor->actions[i].action_id) != 0)
@@ -1567,29 +1568,29 @@ static int emit_actor_removes(uint32_t *used, uint32_t *count,
 
 static int diff_affords(const struct proto_map6_chunk *chunk, uint32_t *used, uint32_t *count)
 {
-	const struct proto_map5_affords *now = affords_of(chunk);
-	uint8_t seen[PROTO_MAP5_AFFORD_ACTORS];
+	const struct proto_map6_affords *now = affords_of(chunk);
+	uint8_t seen[PROTO_MAP6_AFFORD_ACTORS];
 	uint32_t i;
 	uint32_t n = now->actor_count;
 
-	if (n > PROTO_MAP5_AFFORD_ACTORS || shadow.affords.actor_count > PROTO_MAP5_AFFORD_ACTORS)
+	if (n > PROTO_MAP6_AFFORD_ACTORS || shadow.affords.actor_count > PROTO_MAP6_AFFORD_ACTORS)
 		return -1;
 	memset(seen, 0, sizeof seen);
 	for (i = 0; i < n; i++) {
-		const struct proto_map5_afford_actor *actor = &now->actors[i];
-		const struct proto_map5_afford_actor *old = find_actor(&shadow.affords, actor->actor_id);
-		uint8_t acted[PROTO_MAP5_AFFORD_ACTIONS];
+		const struct proto_map6_afford_actor *actor = &now->actors[i];
+		const struct proto_map6_afford_actor *old = find_actor(&shadow.affords, actor->actor_id);
+		uint8_t acted[PROTO_MAP6_AFFORD_ACTIONS];
 		uint32_t a;
 		uint32_t an = actor->action_count;
 		uint32_t s;
 
-		if (an > PROTO_MAP5_AFFORD_ACTIONS)
+		if (an > PROTO_MAP6_AFFORD_ACTIONS)
 			return -1;
 		if (old == NULL) {
 			for (a = 0; a < an; a++) {
-				const struct proto_map5_afford_action *act = &actor->actions[a];
+				const struct proto_map6_afford_action *act = &actor->actions[a];
 
-				if (act->target_count > PROTO_MAP5_AFFORD_TARGETS)
+				if (act->target_count > PROTO_MAP6_AFFORD_TARGETS)
 					return -1;
 				if (emit_afford(used, count, (uint16_t)PROTO_DELTA_AFFORD_ADD,
 						actor->actor_id, act->action_id, act->target_count,
@@ -1606,10 +1607,10 @@ static int diff_affords(const struct proto_map6_chunk *chunk, uint32_t *used, ui
 		}
 		memset(acted, 0, sizeof acted);
 		for (a = 0; a < an; a++) {
-			const struct proto_map5_afford_action *act = &actor->actions[a];
+			const struct proto_map6_afford_action *act = &actor->actions[a];
 			int slot;
 
-			if (act->target_count > PROTO_MAP5_AFFORD_TARGETS)
+			if (act->target_count > PROTO_MAP6_AFFORD_TARGETS)
 				return -1;
 			slot = find_action(old, act->action_id);
 			if (slot < 0) {
@@ -1628,8 +1629,8 @@ static int diff_affords(const struct proto_map6_chunk *chunk, uint32_t *used, ui
 				return -1;
 		}
 		an = old->action_count;
-		if (an > PROTO_MAP5_AFFORD_ACTIONS)
-			an = PROTO_MAP5_AFFORD_ACTIONS;
+		if (an > PROTO_MAP6_AFFORD_ACTIONS)
+			an = PROTO_MAP6_AFFORD_ACTIONS;
 		for (a = 0; a < an; a++) {
 			if (acted[a])
 				continue;
@@ -1647,14 +1648,14 @@ static int diff_affords(const struct proto_map6_chunk *chunk, uint32_t *used, ui
 	return 0;
 }
 
-static const struct proto_map5_cargo_pack *find_pack(const struct proto_map5_cargos *cargos,
+static const struct proto_map6_cargo_pack *find_pack(const struct proto_map6_cargos *cargos,
 						     uint64_t account)
 {
 	uint32_t i;
 	uint32_t n = cargos->pack_count;
 
-	if (n > PROTO_MAP5_CARGO_PACKS)
-		n = PROTO_MAP5_CARGO_PACKS;
+	if (n > PROTO_MAP6_CARGO_PACKS)
+		n = PROTO_MAP6_CARGO_PACKS;
 	for (i = 0; i < n; i++) {
 		if (cargos->packs[i].account_id == account)
 			return &cargos->packs[i];
@@ -1662,13 +1663,13 @@ static const struct proto_map5_cargo_pack *find_pack(const struct proto_map5_car
 	return NULL;
 }
 
-static int find_item(const struct proto_map5_cargo_pack *pack, uint64_t object_id)
+static int find_item(const struct proto_map6_cargo_pack *pack, uint64_t object_id)
 {
 	uint32_t i;
 	uint32_t n = pack->count;
 
-	if (n > PROTO_MAP5_CARGO_CAP)
-		n = PROTO_MAP5_CARGO_CAP;
+	if (n > PROTO_MAP6_CARGO_CAP)
+		n = PROTO_MAP6_CARGO_CAP;
 	for (i = 0; i < n; i++) {
 		if (pack->items[i].object_id == object_id)
 			return (int)i;
@@ -1676,7 +1677,7 @@ static int find_item(const struct proto_map5_cargo_pack *pack, uint64_t object_i
 	return -1;
 }
 
-static int cargo_same(const struct proto_map5_cargo_item *a, const struct proto_map5_cargo_item *b)
+static int cargo_same(const struct proto_map6_cargo_item *a, const struct proto_map6_cargo_item *b)
 {
 	if (a->object_id != b->object_id || a->designation_id != b->designation_id ||
 	    a->quantity != b->quantity)
@@ -1685,13 +1686,13 @@ static int cargo_same(const struct proto_map5_cargo_item *a, const struct proto_
 }
 
 static int emit_pack_removes(uint32_t *used, uint32_t *count,
-			     const struct proto_map5_cargo_pack *pack)
+			     const struct proto_map6_cargo_pack *pack)
 {
 	uint32_t i;
 	uint32_t n = pack->count;
 
-	if (n > PROTO_MAP5_CARGO_CAP)
-		n = PROTO_MAP5_CARGO_CAP;
+	if (n > PROTO_MAP6_CARGO_CAP)
+		n = PROTO_MAP6_CARGO_CAP;
 	for (i = 0; i < n; i++) {
 		if (emit_cargo_remove(used, count, pack->account_id, pack->items[i].object_id) != 0)
 			return -1;
@@ -1701,23 +1702,23 @@ static int emit_pack_removes(uint32_t *used, uint32_t *count,
 
 static int diff_cargos(const struct proto_map6_chunk *chunk, uint32_t *used, uint32_t *count)
 {
-	const struct proto_map5_cargos *now = cargos_of(chunk);
-	uint8_t seen[PROTO_MAP5_CARGO_PACKS];
+	const struct proto_map6_cargos *now = cargos_of(chunk);
+	uint8_t seen[PROTO_MAP6_CARGO_PACKS];
 	uint32_t i;
 	uint32_t n = now->pack_count;
 
-	if (n > PROTO_MAP5_CARGO_PACKS || shadow.cargos.pack_count > PROTO_MAP5_CARGO_PACKS)
+	if (n > PROTO_MAP6_CARGO_PACKS || shadow.cargos.pack_count > PROTO_MAP6_CARGO_PACKS)
 		return -1;
 	memset(seen, 0, sizeof seen);
 	for (i = 0; i < n; i++) {
-		const struct proto_map5_cargo_pack *pack = &now->packs[i];
-		const struct proto_map5_cargo_pack *old = find_pack(&shadow.cargos, pack->account_id);
-		uint8_t held[PROTO_MAP5_CARGO_CAP];
+		const struct proto_map6_cargo_pack *pack = &now->packs[i];
+		const struct proto_map6_cargo_pack *old = find_pack(&shadow.cargos, pack->account_id);
+		uint8_t held[PROTO_MAP6_CARGO_CAP];
 		uint32_t k;
 		uint32_t kn = pack->count;
 		uint32_t s;
 
-		if (kn > PROTO_MAP5_CARGO_CAP)
+		if (kn > PROTO_MAP6_CARGO_CAP)
 			return -1;
 		if (old == NULL) {
 			for (k = 0; k < kn; k++) {
@@ -1751,8 +1752,8 @@ static int diff_cargos(const struct proto_map6_chunk *chunk, uint32_t *used, uin
 				return -1;
 		}
 		kn = old->count;
-		if (kn > PROTO_MAP5_CARGO_CAP)
-			kn = PROTO_MAP5_CARGO_CAP;
+		if (kn > PROTO_MAP6_CARGO_CAP)
+			kn = PROTO_MAP6_CARGO_CAP;
 		for (k = 0; k < kn; k++) {
 			if (held[k])
 				continue;
@@ -1799,8 +1800,8 @@ static void shadow_store(const struct proto_map6_chunk *chunk)
 	const struct proto_map_object *objects =
 		(const struct proto_map_object *)((const unsigned char *)cells +
 						  (size_t)chunk->cell_count * sizeof *cells);
-	const struct proto_map5_tail *tail = tail_of((struct proto_map6_chunk *)chunk);
-	const struct proto_map5_pub *pubs = (const struct proto_map5_pub *)(tail + 1);
+	const struct proto_map6_tail *tail = tail_of((struct proto_map6_chunk *)chunk);
+	const struct proto_map6_pub *pubs = (const struct proto_map6_pub *)(tail + 1);
 	uint32_t n;
 	uint32_t i;
 
@@ -1811,17 +1812,17 @@ static void shadow_store(const struct proto_map6_chunk *chunk)
 	if (n != 0)
 		memcpy(shadow.cells, cells, (size_t)n * sizeof shadow.cells[0]);
 	n = chunk->object_count;
-	if (n > PROTO_MAP5_OBJECT_CAP)
-		n = PROTO_MAP5_OBJECT_CAP;
+	if (n > PROTO_MAP6_OBJECT_CAP)
+		n = PROTO_MAP6_OBJECT_CAP;
 	shadow.object_count = n;
 	if (n != 0)
 		memcpy(shadow.objects, objects, (size_t)n * sizeof shadow.objects[0]);
 	memset(shadow.name_len, 0, sizeof shadow.name_len);
-	for (i = 0; i < n && i < tail->pub_count && i < PROTO_MAP5_OBJECT_CAP; i++) {
+	for (i = 0; i < n && i < tail->pub_count && i < PROTO_MAP6_OBJECT_CAP; i++) {
 		uint16_t len = pubs[i].name_len;
 
-		if (len > PROTO_MAP5_NAME_MAX)
-			len = (uint16_t)PROTO_MAP5_NAME_MAX;
+		if (len > PROTO_MAP6_NAME_MAX)
+			len = (uint16_t)PROTO_MAP6_NAME_MAX;
 		shadow.name_len[i] = len;
 		if (len != 0)
 			memcpy(shadow.name[i], pubs[i].name, len);
@@ -1834,7 +1835,7 @@ static void shadow_store(const struct proto_map6_chunk *chunk)
 
 static void write_publish(struct ecs_world *w, struct proto_map6_chunk *chunk)
 {
-	struct proto_map5_publish *block = publish_block(chunk);
+	struct proto_map6_publish *block = publish_block(chunk);
 	uint32_t used = 0;
 	uint32_t count = 0;
 	int full = !shadow.have || publish_force_full;
@@ -1860,20 +1861,20 @@ static void write_publish(struct ecs_world *w, struct proto_map6_chunk *chunk)
 	shadow_store(chunk);
 }
 
-static void fill_pack(const struct ecs_world *w, struct proto_map5_cargo_pack *pack, uint32_t slot,
+static void fill_pack(const struct ecs_world *w, struct proto_map6_cargo_pack *pack, uint32_t slot,
 		      uint64_t key)
 {
 	uint32_t count;
 	uint32_t k;
 
 	pack->account_id = key;
-	pack->cap = PROTO_MAP5_CARGO_CAP;
+	pack->cap = PROTO_MAP6_CARGO_CAP;
 	count = (w->mask[slot] & ECS_INV) ? w->inv_n[slot] : 0;
-	if (count > PROTO_MAP5_CARGO_CAP)
-		count = PROTO_MAP5_CARGO_CAP;
+	if (count > PROTO_MAP6_CARGO_CAP)
+		count = PROTO_MAP6_CARGO_CAP;
 	pack->count = count;
 	for (k = 0; k < count; k++) {
-		struct proto_map5_cargo_item *it = &pack->items[k];
+		struct proto_map6_cargo_item *it = &pack->items[k];
 		uint32_t item = ecs_find(w, w->inv[slot][k]);
 
 		it->object_id = w->inv[slot][k];
@@ -1887,8 +1888,8 @@ static void fill_pack(const struct ecs_world *w, struct proto_map5_cargo_pack *p
 		if (w->mask[item] & ECS_NAME) {
 			uint16_t len = w->name_len[item];
 
-			if (len > PROTO_MAP5_NAME_MAX)
-				len = PROTO_MAP5_NAME_MAX;
+			if (len > PROTO_MAP6_NAME_MAX)
+				len = PROTO_MAP6_NAME_MAX;
 			it->name_len = len;
 			if (len != 0)
 				memcpy(it->name, w->name[item], len);
@@ -1919,9 +1920,9 @@ static void project(struct ecs_world *w, struct proto_map6_chunk *chunk)
 {
 	struct proto_map6_cell *cells;
 	struct proto_map_object *objects;
-	struct proto_map5_tail *tail;
-	struct proto_map5_pub *pubs;
-	struct proto_map5_result *results;
+	struct proto_map6_tail *tail;
+	struct proto_map6_pub *pubs;
+	struct proto_map6_result *results;
 	uint32_t nobj = 0;
 	uint32_t i;
 	uint32_t nres;
@@ -1943,16 +1944,16 @@ static void project(struct ecs_world *w, struct proto_map6_chunk *chunk)
 	chunk->cell_count = w->cell_count;
 	memcpy(cells, w->cells, (size_t)w->cell_count * sizeof *cells);
 	tail = tail_of(chunk);
-	pubs = (struct proto_map5_pub *)(tail + 1);
-	results = (struct proto_map5_result *)(pubs + PROTO_MAP5_OBJECT_CAP);
+	pubs = (struct proto_map6_pub *)(tail + 1);
+	results = (struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
 	for (i = 0; i < w->n; i++) {
 		uint32_t slot = w->dense[i];
 		struct proto_map_object *obj;
-		struct proto_map5_pub *pub;
+		struct proto_map6_pub *pub;
 
 		if ((w->mask[slot] & ECS_POS) == 0)
 			continue;
-		if (nobj >= PROTO_MAP5_OBJECT_CAP)
+		if (nobj >= PROTO_MAP6_OBJECT_CAP)
 			break;
 		obj = &objects[nobj];
 		pub = &pubs[nobj];
@@ -1989,36 +1990,36 @@ static void project(struct ecs_world *w, struct proto_map6_chunk *chunk)
 		}
 		nobj++;
 	}
-	if (nobj < PROTO_MAP5_OBJECT_CAP) {
+	if (nobj < PROTO_MAP6_OBJECT_CAP) {
 		memset(objects + nobj, 0,
-		       (size_t)(PROTO_MAP5_OBJECT_CAP - nobj) * sizeof *objects);
+		       (size_t)(PROTO_MAP6_OBJECT_CAP - nobj) * sizeof *objects);
 		memset(pubs + nobj, 0,
-		       (size_t)(PROTO_MAP5_OBJECT_CAP - nobj) * sizeof *pubs);
+		       (size_t)(PROTO_MAP6_OBJECT_CAP - nobj) * sizeof *pubs);
 	}
 	chunk->object_count = nobj;
 	tail->sim_tick = w->sim_tick;
 	tail->world_version = w->world_version;
 	tail->pub_count = nobj;
 	nres = w->result_n;
-	if (nres > PROTO_MAP5_RESULT_CAP)
-		nres = PROTO_MAP5_RESULT_CAP;
+	if (nres > PROTO_MAP6_RESULT_CAP)
+		nres = PROTO_MAP6_RESULT_CAP;
 	tail->result_count = nres;
-	memset(results, 0, sizeof(struct proto_map5_result) * PROTO_MAP5_RESULT_CAP);
+	memset(results, 0, sizeof(struct proto_map6_result) * PROTO_MAP6_RESULT_CAP);
 	if (nres != 0)
 		memcpy(results, w->results, (size_t)nres * sizeof *results);
-	memcpy(results + PROTO_MAP5_RESULT_CAP, &afford_map, sizeof afford_map);
+	memcpy(results + PROTO_MAP6_RESULT_CAP, &afford_map, sizeof afford_map);
 	{
-		struct proto_map5_cargos *cargos;
+		struct proto_map6_cargos *cargos;
 		uint32_t packs = 0;
 
-		cargos = (struct proto_map5_cargos *)((struct proto_map5_affords *)(results +
-										    PROTO_MAP5_RESULT_CAP) +
+		cargos = (struct proto_map6_cargos *)((struct proto_map6_affords *)(results +
+										    PROTO_MAP6_RESULT_CAP) +
 						      1);
 		memset(cargos, 0, sizeof *cargos);
 		for (i = 0; i < w->n; i++) {
 			uint32_t slot = w->dense[i];
 
-			if (packs >= PROTO_MAP5_CARGO_PACKS)
+			if (packs >= PROTO_MAP6_CARGO_PACKS)
 				break;
 			if ((w->mask[slot] & ECS_PLAYER) != 0) {
 				fill_pack(w, &cargos->packs[packs], slot, w->account[slot]);
@@ -2570,9 +2571,9 @@ release_actor(struct ecs_world *w, uint64_t actor_id)
 static void push_result(struct ecs_world *w, const struct proto_action *slot,
 			uint16_t code, uint32_t detail)
 {
-	struct proto_map5_result *row;
+	struct proto_map6_result *row;
 
-	if (w->result_n >= PROTO_MAP5_RESULT_CAP)
+	if (w->result_n >= PROTO_MAP6_RESULT_CAP)
 		return;
 	row = &w->results[w->result_n++];
 	memset(row, 0, sizeof *row);
@@ -3236,7 +3237,7 @@ static void scan_props(const struct ecs_world *w, uint32_t slot, char *dst, size
 static void scan_item(const struct ecs_world *w, uint64_t id, char *dst, size_t cap)
 {
 	uint32_t item = ecs_find(w, id);
-	char name[PROTO_MAP5_NAME_MAX + 1u];
+	char name[PROTO_MAP6_NAME_MAX + 1u];
 	char word[16];
 	uint16_t len;
 
@@ -3246,8 +3247,8 @@ static void scan_item(const struct ecs_world *w, uint64_t id, char *dst, size_t 
 	}
 	if ((w->mask[item] & ECS_NAME) != 0 && w->name_len[item] > 0) {
 		len = w->name_len[item];
-		if (len > PROTO_MAP5_NAME_MAX)
-			len = (uint16_t)PROTO_MAP5_NAME_MAX;
+		if (len > PROTO_MAP6_NAME_MAX)
+			len = (uint16_t)PROTO_MAP6_NAME_MAX;
 		memcpy(name, w->name[item], len);
 		name[len] = '\0';
 	} else {
@@ -4412,7 +4413,7 @@ static void cap_reject(struct ecs_world *w, const struct proto_action *slot, uin
 		       const char *token, uint16_t token_len)
 {
 	struct proto_action note;
-	struct proto_map5_result *row;
+	struct proto_map6_result *row;
 	uint32_t before;
 	uint16_t copy_n;
 
@@ -4814,8 +4815,8 @@ static void ruleset6_apply(void *state, const struct proto_action *slot)
 static int ruleset6_legal_map(const struct proto_map6_chunk *image, uint64_t observer_id,
 			  uint16_t *ids, uint32_t *count)
 {
-	const struct proto_map5_affords *map;
-	const struct proto_map5_afford_actor *actor = NULL;
+	const struct proto_map6_affords *map;
+	const struct proto_map6_afford_actor *actor = NULL;
 	uint32_t i;
 	uint32_t n;
 	uint32_t cap;
@@ -4825,7 +4826,7 @@ static int ruleset6_legal_map(const struct proto_map6_chunk *image, uint64_t obs
 	if (image->magic != PROTO_MAP6_MAGIC || image->version != PROTO_MAP6_VERSION)
 		return -1;
 	map = affords_of(image);
-	if (map->actor_count > PROTO_MAP5_AFFORD_ACTORS)
+	if (map->actor_count > PROTO_MAP6_AFFORD_ACTORS)
 		return -1;
 	cap = *count;
 	for (i = 0; i < map->actor_count; i++) {
@@ -4838,13 +4839,13 @@ static int ruleset6_legal_map(const struct proto_map6_chunk *image, uint64_t obs
 		*count = 0;
 		return 0;
 	}
-	if (actor->action_count > PROTO_MAP5_AFFORD_ACTIONS)
+	if (actor->action_count > PROTO_MAP6_AFFORD_ACTIONS)
 		return -1;
 	n = 0;
 	for (i = 0; i < actor->action_count; i++) {
 		if (actor->actions[i].target_count == 0)
 			continue;
-		if (actor->actions[i].target_count > PROTO_MAP5_AFFORD_TARGETS)
+		if (actor->actions[i].target_count > PROTO_MAP6_AFFORD_TARGETS)
 			return -1;
 		if (n >= cap)
 			return -1;
@@ -4896,7 +4897,7 @@ static int emit_comp(struct rs6_buf *b, uint16_t type, const void *payload, uint
 
 static int emit_entity(struct rs6_buf *b, const struct ecs_world *w, uint32_t slot)
 {
-	unsigned char prefix[PROTO_OBJ5_ENTITY_BYTES];
+	unsigned char prefix[PROTO_OBJ6_ENTITY_BYTES];
 	uint16_t comps = 0;
 	uint16_t zero = 0;
 	int pos = (w->mask[slot] & ECS_POS) != 0;
@@ -4946,12 +4947,12 @@ static int emit_entity(struct rs6_buf *b, const struct ecs_world *w, uint32_t sl
 			return -1;
 	}
 	if (name) {
-		unsigned char payload[2u + PROTO_MAP5_NAME_MAX + 3u];
+		unsigned char payload[2u + PROTO_MAP6_NAME_MAX + 3u];
 		uint16_t len = w->name_len[slot];
 		uint16_t sz;
 
-		if (len > PROTO_MAP5_NAME_MAX)
-			len = PROTO_MAP5_NAME_MAX;
+		if (len > PROTO_MAP6_NAME_MAX)
+			len = PROTO_MAP6_NAME_MAX;
 		sz = (uint16_t)((2u + len + 3u) & ~3u);
 		memset(payload, 0, sz);
 		memcpy(payload, &len, sizeof len);
@@ -5045,7 +5046,7 @@ static void ruleset6_save_result(int ok)
 		store_touch();
 }
 
-/* MAP5 cells currently in memory. The caller frees *bytes. */
+/* MAP6 cells currently in memory. The caller frees *bytes. */
 static int emit_cells(unsigned char **bytes, size_t *nbytes)
 {
 	struct proto_map6_chunk hdr;
@@ -5070,7 +5071,7 @@ static int emit_cells(unsigned char **bytes, size_t *nbytes)
 	return 0;
 }
 
-/* OBJ5 entity set currently in memory, sorted by id. The caller frees *bytes. */
+/* OBJ6 entity set currently in memory, sorted by id. The caller frees *bytes. */
 static int emit_entities(unsigned char **bytes, size_t *nbytes)
 {
 	struct rs6_buf buf;
@@ -5119,7 +5120,7 @@ static int emit_entities(unsigned char **bytes, size_t *nbytes)
 	return 0;
 }
 
-/* STR5: directory, then the cells, then the entities on an 8-byte boundary. */
+/* STR6: directory, then the cells, then the entities on an 8-byte boundary. */
 static int emit_store(unsigned char **bytes, size_t *nbytes)
 {
 	unsigned char *cells = NULL;
@@ -5178,7 +5179,7 @@ static int emit_store(unsigned char **bytes, size_t *nbytes)
 	return 0;
 }
 
-/* One STR5 image. *bytes is NULL when persist is off or nothing
+/* One STR6 image. *bytes is NULL when persist is off or nothing
  * has changed since the last copy. A failed build puts the dirty
  * flag back so the next tick retries the whole file.
  */
@@ -5283,7 +5284,7 @@ static int ranges_overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn)
 	return b + bn > a;
 }
 
-/* STR5 sections. Both required, each once, inside the file, 8-byte
+/* STR6 sections. Both required, each once, inside the file, 8-byte
  * aligned, and not overlapping. A byte outside the directory and
  * the two slices is zero.
  */
@@ -5470,7 +5471,7 @@ int ruleset6_test_give(uint64_t account, uint32_t kind, const char *name, uint16
 	uint32_t item;
 	uint64_t id;
 
-	if (rs6 == NULL || out_id == NULL || name_len > PROTO_MAP5_NAME_MAX)
+	if (rs6 == NULL || out_id == NULL || name_len > PROTO_MAP6_NAME_MAX)
 		return -1;
 	if (name_len != 0 && name == NULL)
 		return -1;
@@ -5584,7 +5585,7 @@ int ruleset6_test_place(uint32_t kind, const char *name, uint16_t name_len, int3
 	uint32_t slot;
 	uint64_t id;
 
-	if (rs6 == NULL || out_id == NULL || name_len > PROTO_MAP5_NAME_MAX)
+	if (rs6 == NULL || out_id == NULL || name_len > PROTO_MAP6_NAME_MAX)
 		return -1;
 	if (name_len != 0 && name == NULL)
 		return -1;
@@ -5628,7 +5629,7 @@ int ruleset6_test_churn_ids(void)
 
 int ruleset6_test_set_actor_limit(uint32_t limit)
 {
-	if (limit == 0 || limit > PROTO_MAP5_AFFORD_ACTORS)
+	if (limit == 0 || limit > PROTO_MAP6_AFFORD_ACTORS)
 		return -1;
 	afford_actor_limit = limit;
 	return 0;
@@ -5759,7 +5760,7 @@ int ruleset6_test_capability(void *image, uint64_t actor, const char *text, uint
 	before = rs6->result_n;
 	ruleset6_apply_capability(image, &slot, (const uint8_t *)text, (uint32_t)strlen(text));
 	for (i = rs6->result_n; i > before; i--) {
-		struct proto_map5_result *row = &rs6->results[i - 1u];
+		struct proto_map6_result *row = &rs6->results[i - 1u];
 
 		if (row->actor_id != actor)
 			continue;
@@ -5844,7 +5845,7 @@ int ruleset6_test_event(uint32_t index, struct sim_event *out)
 
 int ruleset6_test_last_result(uint16_t *code, uint64_t *target)
 {
-	struct proto_map5_result *row;
+	struct proto_map6_result *row;
 
 	if (rs6 == NULL || code == NULL || target == NULL || rs6->result_n == 0)
 		return -1;

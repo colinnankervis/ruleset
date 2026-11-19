@@ -45,7 +45,7 @@ struct ecs_world {
 	int32_t y[ECS_MAX];
 	uint32_t kind[ECS_MAX];
 	uint16_t name_len[ECS_MAX];
-	char name[ECS_MAX][PROTO_MAP5_NAME_MAX];
+	char name[ECS_MAX][PROTO_MAP6_NAME_MAX];
 	int32_t qty[ECS_MAX];
 	int32_t capv[ECS_MAX];
 	uint32_t inv_n[ECS_MAX];
@@ -77,7 +77,7 @@ struct ecs_world {
 	uint32_t height;
 	uint64_t world_gen; /* constant for this world */
 	struct proto_map6_cell cells[PROTO_MAP6_CELL_CAP];
-	struct proto_map5_result results[PROTO_MAP5_RESULT_CAP];
+	struct proto_map6_result results[PROTO_MAP6_RESULT_CAP];
 	uint32_t result_n;
 };
 
@@ -317,9 +317,9 @@ static void ecs_set_kind(struct ecs_world *w, uint32_t slot, uint32_t kind)
 
 static void ecs_set_name(struct ecs_world *w, uint32_t slot, const char *bytes, uint16_t len)
 {
-	if (len > PROTO_MAP5_NAME_MAX)
-		len = PROTO_MAP5_NAME_MAX;
-	memset(w->name[slot], 0, PROTO_MAP5_NAME_MAX);
+	if (len > PROTO_MAP6_NAME_MAX)
+		len = PROTO_MAP6_NAME_MAX;
+	memset(w->name[slot], 0, PROTO_MAP6_NAME_MAX);
 	if (len != 0 && bytes != NULL)
 		memcpy(w->name[slot], bytes, len);
 	w->name_len[slot] = len;

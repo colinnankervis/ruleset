@@ -1,20 +1,16 @@
 # Ruleset archives. Protocol headers come from the protocol repo.
-# sim_event.h is the shared log record. ecs.h stays inside ruleset5.
+# sim_event.h is the shared log record. ecs.h stays inside ruleset6.
 CC := cc
-CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I../protocol -Iinclude -Iruleset5
+CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I../protocol -Iinclude -Iruleset6
 
 .PHONY: all test clean
 
-all: build/libruleset5.a build/libruleset6.a
+all: build/libruleset6.a
 
 build:
 	mkdir -p build
 
-build/libruleset5.a: ruleset5/ruleset5.c ruleset5/ecs.h include/sim_event.h | build
-	$(CC) $(CFLAGS) -c -o build/ruleset5.o ruleset5/ruleset5.c
-	ar rcs $@ build/ruleset5.o
-
-# ruleset6 includes "ecs.h". -Iruleset6 must win over -Iruleset5.
+# ruleset6 includes "ecs.h". -Iruleset6 selects that directory.
 RULESET6_CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I../protocol -Iinclude -Iruleset6
 
 build/libruleset6.a: ruleset6/ruleset6.c ruleset6/ecs.h include/sim_event.h | build
@@ -24,11 +20,7 @@ build/libruleset6.a: ruleset6/ruleset6.c ruleset6/ecs.h include/sim_event.h | bu
 build/ruleset6_test: ruleset6/ruleset6_test.c ruleset6/ruleset6.c ruleset6/ecs.h include/sim_event.h | build
 	$(CC) $(RULESET6_CFLAGS) -DRULESET6_TEST -o $@ ruleset6/ruleset6_test.c ruleset6/ruleset6.c
 
-build/ruleset5_test: ruleset5/ruleset5_test.c ruleset5/ruleset5.c ruleset5/ecs.h include/sim_event.h | build
-	$(CC) $(CFLAGS) -DRULESET5_TEST -o $@ ruleset5/ruleset5_test.c ruleset5/ruleset5.c
-
-test: build/ruleset5_test build/ruleset6_test
-	./build/ruleset5_test
+test: build/ruleset6_test
 	./build/ruleset6_test
 
 clean:
