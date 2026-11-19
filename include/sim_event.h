@@ -87,15 +87,6 @@ struct sim_event {
 	uint8_t have_source;
 };
 
-typedef void (*ruleset5_log_fn)(const struct sim_event *ev);
-
-void ruleset5_set_log(ruleset5_log_fn fn);
-void ruleset5_set_trace(int on);
-/* world may be NULL. Tick and generation keep their own meaning. */
-void ruleset5_clock(uint64_t *tick, uint64_t *gen, uint64_t *world);
-/* The next project() writes a full snapshot. */
-void ruleset5_request_full(void);
-
 typedef void (*ruleset6_log_fn)(const struct sim_event *ev);
 
 void ruleset6_set_log(ruleset6_log_fn fn);

@@ -1,6 +1,6 @@
 # ruleset
 
-Server rulesets. Plain C. `ruleset5/` exports `sim_ruleset5_export`. `include/sim_event.h` is the shared log record.
+Server rulesets. Plain C. `ruleset6/` exports `sim_ruleset6_export`. `include/sim_event.h` is the shared log record. A later ruleset is another directory and another export.
 
 Lanes:
 

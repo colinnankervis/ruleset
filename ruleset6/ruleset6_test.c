@@ -152,21 +152,21 @@ static const struct proto_map_object *map6_object(const struct proto_map6_chunk 
 		return NULL;
 	cells = (const struct proto_map6_cell *)(chunk + 1);
 	objects = (const struct proto_map_object *)(cells + chunk->cell_count);
-	for (i = 0; i < chunk->object_count && i < PROTO_MAP5_OBJECT_CAP; i++) {
+	for (i = 0; i < chunk->object_count && i < PROTO_MAP6_OBJECT_CAP; i++) {
 		if (objects[i].object_id == object_id)
 			return &objects[i];
 	}
 	return NULL;
 }
 
-static const struct proto_map5_tail *map6_tail(const struct proto_map6_chunk *chunk)
+static const struct proto_map6_tail *map6_tail(const struct proto_map6_chunk *chunk)
 {
 	const unsigned char *base = (const unsigned char *)chunk;
 	size_t off;
 
 	off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
-	      (size_t)PROTO_MAP5_OBJECT_CAP * sizeof(struct proto_map_object);
-	return (const struct proto_map5_tail *)(base + off);
+	      (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object);
+	return (const struct proto_map6_tail *)(base + off);
 }
 
 static void post_claim(const struct sim_ruleset *rs, void *image, uint32_t caste,
@@ -374,7 +374,7 @@ static const struct proto_map_object *designation_at(const struct proto_map6_chu
 		return NULL;
 	cells = (const struct proto_map6_cell *)(chunk + 1);
 	objects = (const struct proto_map_object *)(cells + chunk->cell_count);
-	for (i = 0; i < chunk->object_count && i < PROTO_MAP5_OBJECT_CAP; i++) {
+	for (i = 0; i < chunk->object_count && i < PROTO_MAP6_OBJECT_CAP; i++) {
 		if (objects[i].x == x && objects[i].y == y &&
 		    objects[i].designation_id == designation)
 			return &objects[i];
