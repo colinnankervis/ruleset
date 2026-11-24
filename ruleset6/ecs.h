@@ -12,11 +12,11 @@
 #include <stdint.h>
 #include <string.h>
 
-#define ECS_MAX 256u
+#define ECS_MAX 1024u
 #define ECS_INV_CAP 8u
 #define ECS_SIDE PROTO_MAP6_SIDE_MAX
 #define ECS_NONE 0xffffffffu
-#define ECS_ID_CAP 512u
+#define ECS_ID_CAP 2048u
 #define ECS_ACCT_CAP 128u
 
 #define ECS_POS 1u
