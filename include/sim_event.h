@@ -50,6 +50,19 @@ enum {
 
 #define SIM_EVENT_TEXT 64u
 
+/* entity_id and target_id are bodies. entity_kind is the primary
+ * body's designation. target_kind is the other body's designation.
+ * target_actor_id is that body's mind, unset when it has none.
+ * No target leaves target_id unset. resource_kind is the flowed
+ * designation on a transfer, and is unset on a pure existence row.
+ * actor_id is the mind. caste_id and x, y are the writer's caste
+ * and cell when the write has them. first_contact stores the
+ * watcher as the primary body and the body seen as the target.
+ * Designations are 10 deer corpse, 11 meat, 20 hall, 30 player,
+ * 31 dead player, 40 unit, 41 dead unit, and 50 living deer.
+ * 30 is the player. 40 is the unit. The column note is
+ * historian/docs/architecture/schema.md.
+ */
 struct sim_event {
 	uint16_t kind;
 	uint64_t actor_id;
@@ -75,6 +88,7 @@ struct sim_event {
 	uint64_t caste_id;
 	uint64_t target_actor_id;
 	uint32_t entity_kind;
+	uint32_t resource_kind;
 	int32_t x;
 	int32_t y;
 	int32_t amount;
@@ -82,6 +96,7 @@ struct sim_event {
 	uint8_t have_caste;
 	uint8_t have_target_actor;
 	uint8_t have_entity_kind;
+	uint8_t have_resource_kind;
 	uint8_t have_xy;
 	uint8_t have_amount;
 	uint8_t have_source;
@@ -104,14 +119,16 @@ static inline int sim_action_is(const struct sim_event *ev, uint16_t id)
 	return ev->have_action && ev->action_id == id;
 }
 
-/* Harvest and deposit, including a later craft that reuses these
- * words. Pickup and drop are not economy.
+/* Harvest, deposit, and withdraw, including a later craft that
+ * reuses these words. Pickup and drop are not economy.
  */
 static inline int sim_event_economy(const struct sim_event *ev)
 {
 	return sim_detail_is(ev, "harvest") || sim_detail_is(ev, "deposit") ||
+	       sim_detail_is(ev, "withdraw") ||
 	       sim_action_is(ev, (uint16_t)PROTO_ACTION_HARVEST) ||
-	       sim_action_is(ev, (uint16_t)PROTO_ACTION_DEPOSIT);
+	       sim_action_is(ev, (uint16_t)PROTO_ACTION_DEPOSIT) ||
+	       sim_action_is(ev, (uint16_t)PROTO_ACTION_WITHDRAW);
 }
 
 /* Rank 6 is unused. 7 and 8 sit above the default history cutoff.
