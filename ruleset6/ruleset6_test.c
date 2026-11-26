@@ -23,8 +23,12 @@ int ruleset6_test_qty(uint64_t object_id, int32_t *out);
 int ruleset6_test_capability(void *image, uint64_t actor, const char *text, uint16_t *code,
 			     uint32_t *flag);
 int ruleset6_test_gm(int32_t x, int32_t y, uint64_t account);
+int ruleset6_test_give(uint64_t account, uint32_t kind, const char *name, uint16_t name_len,
+		       int32_t qty, uint64_t *out_id);
 int ruleset6_test_body(uint64_t object_id, uint32_t *kind, uint64_t *actor, uint32_t *caste,
 		       uint32_t *inv_n, int32_t *qty, int *minded);
+int ruleset6_test_afford_has(uint64_t actor, uint16_t action, uint64_t entity);
+int ruleset6_test_afford_n(uint64_t actor, uint32_t *out);
 int ruleset6_test_events_clear(void);
 int ruleset6_test_event_n(uint32_t *out);
 int ruleset6_test_event(uint32_t index, struct sim_event *out);
@@ -182,8 +186,9 @@ static void post_claim(const struct sim_ruleset *rs, void *image, uint32_t caste
 	rs->apply(image, &slot);
 }
 
-/* A hall with room publishes the bit. A full quantity, eight items,
- * and a deer do not. Claim restamps that caste and publishes nothing.
+/* A hall with a free id slot publishes the bit, including one whose
+ * quantity already fills its capacity. Eight items and a deer do not.
+ * Claim restamps that caste and publishes nothing.
  */
 static void test_room(const struct sim_ruleset *rs, void *image)
 {
@@ -221,7 +226,8 @@ static void test_room(const struct sim_ruleset *rs, void *image)
 	obj = map6_object(chunk, open_id);
 	expect(obj != NULL && obj->flags == (uint32_t)PROTO_OBJECT_TAKES_ONE, "open hall bit");
 	obj = map6_object(chunk, full_id);
-	expect(obj != NULL && obj->flags == 0, "full hall bit");
+	expect(obj != NULL && obj->flags == (uint32_t)PROTO_OBJECT_TAKES_ONE,
+	       "full quantity still has a slot");
 	obj = map6_object(chunk, packed_id);
 	expect(obj != NULL && obj->flags == 0, "packed hall bit");
 	obj = map6_object(chunk, deer_id);
@@ -548,12 +554,16 @@ static void test_lives(const struct sim_ruleset *rs, void *image)
 	       "corpse published without a mind");
 	expect(count_kind((uint16_t)SIM_EVENT_DEATH) == 1, "one death");
 	expect(take_kind((uint16_t)SIM_EVENT_DEATH, 0, &ev) == 0, "death row");
-	expect(ev.have_actor && ev.actor_id == mind, "death still names the mind");
-	expect(ev.have_entity && ev.entity_id == deer, "death entity");
-	expect(ev.have_caste && ev.caste_id == 11u, "death caste before the clear");
-	expect(ev.have_entity_kind && ev.entity_kind == RULESET6_KIND_DEER, "death corpse kind");
+	expect(ev.have_actor && ev.actor_id == gm, "death names the gm");
+	expect(ev.have_entity && ev.entity_id == PROTO_PLAYER_OBJECT_BASE + gm,
+	       "death entity is the gm body");
+	expect(!ev.have_caste, "death caste is the writer's");
+	expect(ev.have_entity_kind && ev.entity_kind == RULESET6_KIND_PLAYER, "death writer kind");
+	expect(ev.have_target && ev.target_id == deer, "death target is the victim");
+	expect(ev.have_target_actor && ev.target_actor_id == mind, "death names the removed mind");
+	expect(ev.have_target_kind && ev.target_kind == RULESET6_KIND_DEER, "death corpse kind");
 	expect(ev.have_amount && ev.amount == 5, "death quantity");
-	expect(ev.have_xy && ev.x == 100 && ev.y == 100, "death cell");
+	expect(ev.have_xy && ev.x == 100 && ev.y == 102, "death cell is the gm");
 	expect(ev.have_source && strcmp(ev.source, "gm") == 0, "death source");
 	expect(ev.have_detail && strcmp(ev.detail, "death") == 0, "death detail");
 
@@ -576,24 +586,33 @@ static void test_lives(const struct sim_ruleset *rs, void *image)
 	expect(kind == RULESET6_KIND_DEAD_UNIT && minded == 0 && inv_n == 1 && qty == INT32_MIN,
 	       "dead unit keeps its pack");
 	expect(take_kind((uint16_t)SIM_EVENT_DEATH, 0, &ev) == 0, "unit death row");
-	expect(ev.have_entity_kind && ev.entity_kind == RULESET6_KIND_DEAD_UNIT && !ev.have_amount,
-	       "unit death has no quantity");
+	expect(ev.have_actor && ev.actor_id == gm && ev.have_entity &&
+		       ev.entity_id == PROTO_PLAYER_OBJECT_BASE + gm && ev.have_target &&
+		       ev.target_id == unit && ev.have_target_kind &&
+		       ev.target_kind == RULESET6_KIND_DEAD_UNIT && !ev.have_amount &&
+		       ev.have_xy && ev.x == 100 && ev.y == 102,
+	       "unit death names the gm and the corpse");
 
 	expect(ruleset6_test_events_clear() == 0, "clear destroy");
 	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DESTROY, 100, 104);
 	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_DESTROYED) == 2, "item then body");
 	expect(take_kind((uint16_t)SIM_EVENT_ENTITY_DESTROYED, 0, &item) == 0, "destroyed item");
 	expect(take_kind((uint16_t)SIM_EVENT_ENTITY_DESTROYED, 1, &body) == 0, "destroyed body");
-	expect(!item.have_actor && item.have_entity_kind && item.entity_kind == RULESET6_KIND_MEAT &&
-		       item.have_amount && item.amount == 1 && !item.have_xy && item.have_source &&
-		       strcmp(item.source, "gm") == 0 && item.have_detail &&
-		       strcmp(item.detail, "destroy") == 0 && item.entity_id != unit,
+	expect(item.have_actor && item.actor_id == gm && item.have_entity &&
+		       item.entity_id == PROTO_PLAYER_OBJECT_BASE + gm && item.have_entity_kind &&
+		       item.entity_kind == RULESET6_KIND_PLAYER && item.have_target &&
+		       item.target_id != unit && item.have_target_kind &&
+		       item.target_kind == RULESET6_KIND_MEAT && item.have_xy && item.x == 100 &&
+		       item.y == 102 && item.have_source && strcmp(item.source, "gm") == 0 &&
+		       item.have_detail && strcmp(item.detail, "destroy") == 0,
 	       "meat leaves before the corpse");
-	expect(!body.have_actor && body.have_entity && body.entity_id == unit && body.have_entity_kind &&
-		       body.entity_kind == RULESET6_KIND_DEAD_UNIT && body.have_amount &&
-		       body.amount == 1 && body.have_xy && body.x == 100 && body.y == 104 &&
-		       body.have_source && strcmp(body.source, "gm") == 0,
-	       "corpse destroy has no mind");
+	expect(body.have_actor && body.actor_id == gm && body.have_entity &&
+		       body.entity_id == PROTO_PLAYER_OBJECT_BASE + gm && body.have_target &&
+		       body.target_id == unit && body.have_target_kind &&
+		       body.target_kind == RULESET6_KIND_DEAD_UNIT && body.have_xy &&
+		       body.x == 100 && body.y == 102 && body.have_source &&
+		       strcmp(body.source, "gm") == 0,
+	       "corpse destroy names the gm body");
 
 	expect(ruleset6_test_place(RULESET6_KIND_HALL, NULL, 0, 100, 106, 0, 100, &hall) == 0,
 	       "place hall");
@@ -668,6 +687,28 @@ static int take_detail(uint16_t kind, const char *detail, struct sim_event *out)
 	return -1;
 }
 
+static int take_contact(uint32_t target_kind, struct sim_event *out)
+{
+	uint32_t n = 0;
+	uint32_t i;
+
+	if (out == NULL || ruleset6_test_event_n(&n) != 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		struct sim_event ev;
+
+		if (ruleset6_test_event(i, &ev) != 0)
+			continue;
+		if (ev.kind == (uint16_t)SIM_EVENT_FIRST_CONTACT && ev.have_detail &&
+		    strcmp(ev.detail, "contact") == 0 && ev.have_target_kind &&
+		    ev.target_kind == target_kind) {
+			*out = ev;
+			return 0;
+		}
+	}
+	return -1;
+}
+
 /* A painted hall is not first contact. Contact is the first 9x9 in
  * which that caste sees the kind. Harvest and deposit each score once.
  */
@@ -689,6 +730,12 @@ static void test_history(const struct sim_ruleset *rs, void *image)
 	uint64_t agent = 0;
 	uint16_t code = 0;
 	uint32_t flag = 0;
+	uint64_t result_target = 0;
+	int32_t hall_qty = 0;
+	uint32_t inv_n = 0;
+	uint32_t kind = 0;
+	uint32_t caste = 0;
+	int minded = 0;
 
 	paint(150, 150, 158, 154, PROTO_TERRAIN_PLAINS);
 	paint(190, 190, 190, 190, PROTO_TERRAIN_PLAINS);
@@ -719,11 +766,19 @@ static void test_history(const struct sim_ruleset *rs, void *image)
 	unit = obj->object_id;
 	mind = PROTO_UNIT_ACTOR_BASE + unit;
 	expect(count_detail((uint16_t)SIM_EVENT_FIRST_CONTACT, "contact") == 2, "two kinds");
-	expect(take_detail((uint16_t)SIM_EVENT_FIRST_CONTACT, "contact", &ev) == 0, "contact row");
+	expect(take_contact(RULESET6_KIND_HALL, &ev) == 0, "hall contact");
 	expect(ev.have_caste && ev.caste_id == 13u && ev.have_actor && ev.actor_id == mind &&
-		       ev.have_entity && ev.entity_id == unit && ev.have_source &&
+		       ev.have_entity && ev.entity_id == unit && ev.have_entity_kind &&
+		       ev.entity_kind == RULESET6_KIND_UNIT && ev.have_target &&
+		       ev.target_id == hall && !ev.have_target_actor && ev.have_source &&
 		       strcmp(ev.source, "world") == 0 && sim_event_rank(&ev) == 1,
-	       "contact names the caste");
+	       "hall contact names the hall");
+	expect(take_contact(RULESET6_KIND_UNIT, &ev) == 0, "self contact");
+	expect(ev.have_entity && ev.entity_id == unit && ev.have_entity_kind &&
+		       ev.entity_kind == RULESET6_KIND_UNIT && ev.have_target &&
+		       ev.target_id == unit && ev.have_target_actor &&
+		       ev.target_actor_id == mind && ev.actor_id == mind,
+	       "self contact names the unit");
 	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_CREATED) == 0, "seeing a hall is not a create");
 
 	close_empty(rs, image);
@@ -735,9 +790,11 @@ static void test_history(const struct sim_ruleset *rs, void *image)
 	expect(ruleset6_test_events_clear() == 0, "clear before deer contact");
 	close_empty(rs, image);
 	expect(count_detail((uint16_t)SIM_EVENT_FIRST_CONTACT, "contact") == 1, "deer contact");
-	expect(take_detail((uint16_t)SIM_EVENT_FIRST_CONTACT, "contact", &ev) == 0 &&
-		       ev.have_entity_kind && ev.entity_kind == RULESET6_KIND_DEER,
-	       "deer kind");
+	expect(take_contact(RULESET6_KIND_DEER, &ev) == 0 && ev.have_target &&
+		       ev.target_id == deer && !ev.have_target_actor && ev.have_entity &&
+		       ev.entity_id == unit && ev.have_entity_kind &&
+		       ev.entity_kind == RULESET6_KIND_UNIT,
+	       "deer contact names the carcass");
 
 	expect(ruleset6_test_events_clear() == 0, "clear before bad harvest");
 	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_HARVEST, 0, 0, 1);
@@ -758,16 +815,19 @@ static void test_history(const struct sim_ruleset *rs, void *image)
 	expect(count_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "harvest") == 1, "one harvest score");
 	expect(take_kind((uint16_t)SIM_EVENT_ENTITY_CREATED, 0, &ev) == 0, "meat create");
 	meat = ev.entity_id;
-	expect(ev.have_detail && strcmp(ev.detail, "harvest") == 0 && sim_event_rank(&ev) == 2,
+	expect(ev.have_detail && strcmp(ev.detail, "harvest") == 0 && sim_event_rank(&ev) == 2 &&
+		       ev.have_target && ev.target_id == unit && ev.have_entity_kind &&
+		       ev.entity_kind == RULESET6_KIND_MEAT && !ev.have_resource_kind,
 	       "meat create stays existence");
 	expect(take_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "harvest", &ev) == 0, "harvest row");
-	expect(ev.have_action && ev.action_id == (uint16_t)PROTO_ACTION_HARVEST && ev.have_amount &&
-		       ev.amount == 1 && ev.have_entity_kind &&
-		       ev.entity_kind == RULESET6_KIND_MEAT && ev.have_entity &&
+	expect(!ev.have_action && ev.have_amount && ev.amount == 1 && ev.have_entity_kind &&
+		       ev.entity_kind == RULESET6_KIND_DEER && ev.have_resource_kind &&
+		       ev.resource_kind == RULESET6_KIND_MEAT && ev.have_entity &&
 		       ev.entity_id == deer && ev.have_target && ev.target_id == unit &&
 		       ev.have_old && strcmp(ev.old_value, "5") == 0 && ev.have_new &&
 		       strcmp(ev.new_value, "4") == 0 && ev.have_source &&
-		       strcmp(ev.source, "agent") == 0 && sim_event_rank(&ev) == 3,
+		       strcmp(ev.source, "agent") == 0 && ev.have_caste && ev.caste_id == 13u &&
+		       ev.have_xy && ev.x == 152 && ev.y == 151 && sim_event_rank(&ev) == 3,
 	       "harvest score");
 
 	close_empty(rs, image);
@@ -782,14 +842,38 @@ static void test_history(const struct sim_ruleset *rs, void *image)
 	expect(count_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "deposit") == 1, "one deposit score");
 	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_CREATED) == 0, "deposit creates nothing");
 	expect(take_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "deposit", &ev) == 0, "deposit row");
-	expect(ev.have_action && ev.action_id == (uint16_t)PROTO_ACTION_DEPOSIT && ev.have_amount &&
-		       ev.amount == 1 && ev.have_entity_kind &&
-		       ev.entity_kind == RULESET6_KIND_MEAT && ev.have_entity &&
+	expect(!ev.have_action && ev.have_amount && ev.amount == 1 && ev.have_entity_kind &&
+		       ev.entity_kind == RULESET6_KIND_UNIT && ev.have_resource_kind &&
+		       ev.resource_kind == RULESET6_KIND_MEAT && ev.have_entity &&
 		       ev.entity_id == unit && ev.have_target && ev.target_id == hall &&
-		       ev.have_target_kind && ev.target_kind == RULESET6_KIND_HALL && ev.have_old &&
-		       strcmp(ev.old_value, "0") == 0 && ev.have_new && strcmp(ev.new_value, "1") == 0 &&
-		       ev.have_source && strcmp(ev.source, "agent") == 0 && sim_event_rank(&ev) == 3,
+		       ev.have_target_kind && ev.target_kind == RULESET6_KIND_HALL && !ev.have_old &&
+		       !ev.have_new && ev.have_source && strcmp(ev.source, "agent") == 0 &&
+		       sim_event_rank(&ev) == 3,
 	       "deposit score");
+	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_DESTROYED) == 0, "deposit keeps the meat");
+	expect(ruleset6_test_qty(hall, &hall_qty) == 0 && hall_qty == 0, "hall quantity stays");
+
+	close_empty(rs, image);
+	expect(ruleset6_test_events_clear() == 0, "clear before withdraw");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_WITHDRAW, 0, 0, meat);
+	expect(ruleset6_test_last_result(&code, &result_target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_OK,
+	       "withdraw ok");
+	expect(count_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "withdraw") == 1,
+	       "one withdraw score");
+	expect(count_kind((uint16_t)SIM_EVENT_ENTITY_DESTROYED) == 0, "withdraw destroys nothing");
+	expect(take_detail((uint16_t)SIM_EVENT_INVENTORY_CHANGE, "withdraw", &ev) == 0,
+	       "withdraw row");
+	expect(!ev.have_action && ev.have_amount && ev.amount == 1 && ev.have_entity &&
+		       ev.entity_id == hall && ev.have_entity_kind &&
+		       ev.entity_kind == RULESET6_KIND_HALL && ev.have_target &&
+		       ev.target_id == unit && ev.have_resource_kind &&
+		       ev.resource_kind == RULESET6_KIND_MEAT && !ev.have_old && !ev.have_new &&
+		       sim_event_rank(&ev) == 3,
+	       "withdraw score");
+	expect(ruleset6_test_body(unit, &kind, &mind, &caste, &inv_n, &hall_qty, &minded) == 0 &&
+		       inv_n == 1,
+	       "meat returns to the pack");
 
 	expect(ruleset6_test_events_clear() == 0, "clear before terrain");
 	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, 150, 150,
@@ -806,6 +890,84 @@ static void test_history(const struct sim_ruleset *rs, void *image)
 		    PROTO_TERRAIN_FOREST);
 	expect(count_detail((uint16_t)SIM_EVENT_COMMAND_ACCEPTED, "terrain") == 0,
 	       "same terrain writes nothing");
+}
+
+/* A player or a unit, living or dead, is not cargo. A dead player is
+ * offered nothing, and destroying that corpse still names the account.
+ */
+static void test_cargo(const struct sim_ruleset *rs, void *image)
+{
+	uint64_t gm = 42;
+	uint64_t player = 9;
+	uint64_t dead = 8;
+	uint64_t unit = 0;
+	uint64_t packed = 0;
+	uint64_t meat = 0;
+	uint64_t mind = 0;
+	uint64_t bodies[4];
+	uint32_t kinds[4];
+	uint32_t afford_n = 1;
+	uint16_t code = 0;
+	uint64_t target = 1;
+	uint32_t i;
+
+	paint(180, 180, 184, 184, PROTO_TERRAIN_PLAINS);
+	expect(ruleset6_test_gm(180, 180, player) == 0, "cargo player");
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, NULL, 0, 181, 180, 0, 8, &bodies[0]) == 0,
+	       "cargo hall");
+	expect(ruleset6_test_unit(180, 181, 22, &unit) == 0, "cargo neighbor");
+	mind = PROTO_UNIT_ACTOR_BASE + unit;
+	kinds[0] = RULESET6_KIND_PLAYER;
+	kinds[1] = RULESET6_KIND_DEAD_PLAYER;
+	kinds[2] = RULESET6_KIND_UNIT;
+	kinds[3] = RULESET6_KIND_DEAD_UNIT;
+	expect(ruleset6_test_place(kinds[0], NULL, 0, 181, 181, 0, 0, &bodies[0]) == 0,
+	       "place player body");
+	expect(ruleset6_test_place(kinds[1], NULL, 0, 182, 180, 0, 0, &bodies[1]) == 0,
+	       "place dead player");
+	expect(ruleset6_test_place(kinds[2], NULL, 0, 182, 181, 0, 0, &bodies[2]) == 0,
+	       "place unit body");
+	expect(ruleset6_test_place(kinds[3], NULL, 0, 182, 182, 0, 0, &bodies[3]) == 0,
+	       "place dead unit");
+	expect(ruleset6_test_give(player, RULESET6_KIND_UNIT, "body", 4, 1, &packed) == 0,
+	       "pack a unit");
+	expect(ruleset6_test_give(player, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0, "pack meat");
+	close_empty(rs, image);
+	for (i = 0; i < 4; i++) {
+		expect(!ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_PICKUP, bodies[i]),
+		       "body is not a pickup");
+		post_action(rs, image, player, (uint16_t)PROTO_ACTION_PICKUP, 181, 181, bodies[i]);
+		expect(ruleset6_test_last_result(&code, &target) == 0 &&
+			       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+		       "pickup of a body is refused");
+	}
+	expect(!ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_DROP, packed),
+	       "unit is not a drop");
+	expect(!ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_DEPOSIT, packed),
+	       "unit is not a deposit");
+	post_action(rs, image, player, (uint16_t)PROTO_ACTION_DROP, 183, 180, packed);
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "drop of a unit is refused");
+	post_action(rs, image, player, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, packed);
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "deposit of a unit is refused");
+	expect(!ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_WITHDRAW, meat),
+	       "a living pack is not a withdraw source");
+
+	expect(ruleset6_test_gm(184, 184, dead) == 0, "plant doomed player");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 184, 184);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK &&
+		       target == 0,
+	       "player death leaves the socket");
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_n(dead, &afford_n) == 0 && afford_n == 0,
+	       "a dead player is offered nothing");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DESTROY, 184, 184);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK &&
+		       target == dead,
+	       "destroying the corpse reports the account");
 }
 
 int main(void)
@@ -869,6 +1031,7 @@ int main(void)
 	test_same_tick(rs, image);
 	test_lives(rs, image);
 	test_history(rs, image);
+	test_cargo(rs, image);
 
 	rs->set_persist(1);
 	expect(rs->save(image, &saved, &saved_n) == 0 && saved != NULL, "save");
