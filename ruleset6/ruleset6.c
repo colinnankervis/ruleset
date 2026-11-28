@@ -676,7 +676,17 @@ static int32_t item_add(const struct ecs_world *w, uint32_t item)
 	return 1;
 }
 
-/* The single positioned hall within Chebyshev range, or none. */
+/* A hall or a bag. Deposit names one of these. A living pack is
+ * a withdraw source and is not a deposit target.
+ */
+static int deposit_container(uint32_t kind)
+{
+	return kind == RULESET6_KIND_HALL || kind == RULESET6_KIND_BAG;
+}
+
+/* The single positioned hall or bag within Chebyshev range, or none.
+ * Two containers suppress deposit. A carried bag has no cell.
+ */
 static int hall_in_range(const struct ecs_world *w, uint32_t who, uint32_t *hall_out)
 {
 	uint32_t i;
@@ -690,7 +700,7 @@ static int hall_in_range(const struct ecs_world *w, uint32_t who, uint32_t *hall
 
 		if ((w->mask[slot] & (ECS_POS | ECS_KIND)) != (ECS_POS | ECS_KIND))
 			continue;
-		if (w->kind[slot] != RULESET6_KIND_HALL)
+		if (!deposit_container(w->kind[slot]))
 			continue;
 		if (!within_one(w, who, slot))
 			continue;
@@ -850,20 +860,15 @@ static int actor_gm(const struct ecs_world *w, uint32_t self)
 	return self < ECS_MAX && (w->mask[self] & ECS_PLAYER) != 0 && w->gm[self] != 0;
 }
 
-/* A carried or ground item. A deer corpse, a hall, and a player or
- * a unit, living or dead, are bodies. Meat stays cargo. A living
- * deer is unchanged by this predicate.
+/* A carried or ground item. Kind 0 is no designation. A hall stays
+ * on its cell. Every other kind is cargo, including a bag, a corpse,
+ * a living deer, a player, and a unit.
  */
 static int item_kind(const struct ecs_world *w, uint32_t slot)
 {
-	uint32_t kind;
-
 	if ((w->mask[slot] & ECS_KIND) == 0 || w->kind[slot] == 0)
 		return 0;
-	kind = w->kind[slot];
-	if (kind == RULESET6_KIND_DEER || kind == RULESET6_KIND_HALL ||
-	    kind == RULESET6_KIND_PLAYER || kind == RULESET6_KIND_DEAD_PLAYER ||
-	    kind == RULESET6_KIND_UNIT || kind == RULESET6_KIND_DEAD_UNIT)
+	if (w->kind[slot] == RULESET6_KIND_HALL)
 		return 0;
 	return 1;
 }
@@ -941,15 +946,6 @@ static void collect_trace(const struct ecs_world *w, uint32_t self,
 	add_target(out, n, ~0ull, INT32_MIN, INT32_MIN);
 }
 
-static void collect_create(const struct ecs_world *w, uint32_t self,
-			   struct proto_afford_target *out, uint32_t *n)
-{
-	if (!actor_gm(w, self))
-		return;
-	add_target(out, n, RULESET6_KIND_DEER, 0, 0);
-	add_target(out, n, RULESET6_KIND_HALL, 0, 0);
-}
-
 static void collect_terrain(const struct ecs_world *w, uint32_t self,
 			    struct proto_afford_target *out, uint32_t *n)
 {
@@ -1004,11 +1000,15 @@ static void collect_drop(const struct ecs_world *w, uint32_t self, struct proto_
 	}
 }
 
-/* A hall, a dead player, or a dead unit. A living pack is not a source. */
+/* Hall, bag, and a player or unit pack, living or dead. The holder's
+ * own pack is excluded by the caller. A carried bag has no cell, so
+ * it is not a source until it is dropped.
+ */
 static int container_kind(uint32_t kind)
 {
-	return kind == RULESET6_KIND_HALL || kind == RULESET6_KIND_DEAD_PLAYER ||
-	       kind == RULESET6_KIND_DEAD_UNIT;
+	return kind == RULESET6_KIND_HALL || kind == RULESET6_KIND_BAG ||
+	       kind == RULESET6_KIND_PLAYER || kind == RULESET6_KIND_DEAD_PLAYER ||
+	       kind == RULESET6_KIND_UNIT || kind == RULESET6_KIND_DEAD_UNIT;
 }
 
 static uint32_t holder_of(const struct ecs_world *w, uint64_t item_id)
@@ -1111,7 +1111,7 @@ static const struct {
 	{ (uint16_t)PROTO_ACTION_DESTROY, collect_gm_mark },
 	{ (uint16_t)PROTO_ACTION_DEATH, collect_gm_mark },
 	{ (uint16_t)PROTO_ACTION_SCAN, collect_gm_mark },
-	{ (uint16_t)PROTO_ACTION_CREATE, collect_create },
+	{ (uint16_t)PROTO_ACTION_CREATE, collect_gm_mark },
 	{ (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, collect_terrain },
 	{ (uint16_t)PROTO_ACTION_PICKUP, collect_pickup },
 	{ (uint16_t)PROTO_ACTION_DROP, collect_drop },
@@ -1555,6 +1555,11 @@ static int names_equal(uint16_t alen, const char *a, uint16_t blen, const char *
 	return memcmp(a, b, alen) == 0;
 }
 
+static int object_carried(const struct proto_map_object *obj)
+{
+	return (obj->flags & (uint32_t)PROTO_OBJECT_CARRIED) != 0;
+}
+
 static int find_id(const struct proto_map_object *objs, uint32_t n, uint64_t id)
 {
 	uint32_t i;
@@ -1590,6 +1595,26 @@ static int diff_objects(const struct proto_map6_chunk *chunk, uint32_t *used, ui
 		if (i < tail->pub_count && i < PROTO_MAP6_OBJECT_CAP) {
 			name_len = pubs[i].name_len;
 			name = pubs[i].name;
+		}
+		/* A carried body is not a map object. Pickup removes it
+		 * once. Later steps of the holder do not emit it again.
+		 * A drop is an ordinary replace, which the client adds.
+		 */
+		if (object_carried(&objects[i])) {
+			if (old >= 0) {
+				struct proto_delta_id {
+					uint64_t object_id;
+				} body;
+
+				seen[old] = 1;
+				if (!object_carried(&shadow.objects[old])) {
+					body.object_id = objects[i].object_id;
+					if (emit_op(used, count, (uint16_t)PROTO_DELTA_OBJECT_REMOVE,
+						    &body, (uint32_t)sizeof body) != 0)
+						return -1;
+				}
+			}
+			continue;
 		}
 		if (old < 0) {
 			if (emit_object(used, count, (uint16_t)PROTO_DELTA_OBJECT_ADD, &objects[i],
@@ -2010,12 +2035,12 @@ static void fill_pack(const struct ecs_world *w, struct proto_map6_cargo_pack *p
 	}
 }
 
-/* A hall with a free id slot publishes the bit. Stored quantity is
- * ignored. Eight carried ids leave the bit clear.
+/* A hall or a bag with a free id slot publishes the bit. Stored
+ * quantity is ignored. Eight carried ids leave the bit clear.
  */
 static int hall_takes_one(const struct ecs_world *w, uint32_t slot)
 {
-	if ((w->mask[slot] & ECS_KIND) == 0 || w->kind[slot] != RULESET6_KIND_HALL)
+	if ((w->mask[slot] & ECS_KIND) == 0 || !deposit_container(w->kind[slot]))
 		return 0;
 	if (w->inv_n[slot] >= ECS_INV_CAP)
 		return 0;
@@ -2023,6 +2048,81 @@ static int hall_takes_one(const struct ecs_world *w, uint32_t slot)
 }
 
 static void note_contacts(struct ecs_world *w);
+
+/* A login, including a corpse that still holds the account, or any
+ * body whose mind is still bound. Meat and a mindless bag are not.
+ */
+static int publishes_view(const struct ecs_world *w, uint32_t slot)
+{
+	if ((w->mask[slot] & ECS_PLAYER) != 0)
+		return 1;
+	if ((w->mask[slot] & (ECS_VITALS | ECS_IDENTITY)) != (ECS_VITALS | ECS_IDENTITY))
+		return 0;
+	return w->ident_actor[slot] != 0;
+}
+
+/* The positioned holder. A bag or a hall with no cell walks outward.
+ * No positioned holder means the body stays out of the image.
+ */
+static int carrier_cell(const struct ecs_world *w, uint32_t slot, int32_t *x, int32_t *y)
+{
+	uint64_t id;
+	uint32_t guard;
+
+	id = w->id[slot];
+	for (guard = 0; guard < ECS_MAX; guard++) {
+		uint32_t holder = holder_of(w, id);
+
+		if (holder == ECS_NONE || holder == slot)
+			return 0;
+		if ((w->mask[holder] & ECS_POS) != 0) {
+			*x = w->x[holder];
+			*y = w->y[holder];
+			return 1;
+		}
+		id = w->id[holder];
+		slot = holder;
+	}
+	return 0;
+}
+
+static void project_object(const struct ecs_world *w, uint32_t slot, int32_t x, int32_t y,
+			   int carried, struct proto_map_object *obj, struct proto_map6_pub *pub)
+{
+	memset(obj, 0, sizeof *obj);
+	memset(pub, 0, sizeof *pub);
+	obj->object_id = w->id[slot];
+	obj->x = x;
+	obj->y = y;
+	obj->designation_id = (w->mask[slot] & ECS_KIND) ? w->kind[slot] : 0;
+	if (carried)
+		obj->flags |= (uint32_t)PROTO_OBJECT_CARRIED;
+	else if (hall_takes_one(w, slot))
+		obj->flags |= (uint32_t)PROTO_OBJECT_TAKES_ONE;
+	pub->object_id = obj->object_id;
+	pub->x = x;
+	pub->y = y;
+	pub->designation_id = obj->designation_id;
+	pub->quantity = (w->mask[slot] & ECS_QTY) ? w->qty[slot] : INT32_MIN;
+	pub->capacity = (w->mask[slot] & ECS_CAP) ? w->capv[slot] : INT32_MIN;
+	pub->inventory_count = (w->mask[slot] & ECS_INV) ? w->inv_n[slot] : 0;
+	pub->inventory_cap = (w->mask[slot] & ECS_INV) ? ECS_INV_CAP : 0;
+	pub->account_id = (w->mask[slot] & ECS_PLAYER) ? w->account[slot] : 0;
+	if ((w->mask[slot] & ECS_PLAYER) != 0 || unit_body(w, slot))
+		pub->agent_version = w->agent_version[slot];
+	obj->caste_id = w->caste_id[slot];
+	if ((w->mask[slot] & (ECS_VITALS | ECS_IDENTITY)) == (ECS_VITALS | ECS_IDENTITY)) {
+		obj->agent_mark = 1;
+		obj->health = w->health[slot];
+		obj->thirst = w->thirst[slot];
+		obj->hunger = w->hunger[slot];
+		obj->actor_id = w->ident_actor[slot];
+	}
+	if (w->mask[slot] & ECS_NAME) {
+		pub->name_len = w->name_len[slot];
+		memcpy(pub->name, w->name[slot], pub->name_len);
+	}
+}
 
 static void project(struct ecs_world *w, struct proto_map6_chunk *chunk)
 {
@@ -2056,46 +2156,26 @@ static void project(struct ecs_world *w, struct proto_map6_chunk *chunk)
 	results = (struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
 	for (i = 0; i < w->n; i++) {
 		uint32_t slot = w->dense[i];
-		struct proto_map_object *obj;
-		struct proto_map6_pub *pub;
 
 		if ((w->mask[slot] & ECS_POS) == 0)
 			continue;
 		if (nobj >= PROTO_MAP6_OBJECT_CAP)
 			break;
-		obj = &objects[nobj];
-		pub = &pubs[nobj];
-		memset(obj, 0, sizeof *obj);
-		memset(pub, 0, sizeof *pub);
-		obj->object_id = w->id[slot];
-		obj->x = w->x[slot];
-		obj->y = w->y[slot];
-		obj->designation_id = (w->mask[slot] & ECS_KIND) ? w->kind[slot] : 0;
-		if (hall_takes_one(w, slot))
-			obj->flags |= (uint32_t)PROTO_OBJECT_TAKES_ONE;
-		pub->object_id = obj->object_id;
-		pub->x = obj->x;
-		pub->y = obj->y;
-		pub->designation_id = obj->designation_id;
-		pub->quantity = (w->mask[slot] & ECS_QTY) ? w->qty[slot] : INT32_MIN;
-		pub->capacity = (w->mask[slot] & ECS_CAP) ? w->capv[slot] : INT32_MIN;
-		pub->inventory_count = (w->mask[slot] & ECS_INV) ? w->inv_n[slot] : 0;
-		pub->inventory_cap = (w->mask[slot] & ECS_INV) ? ECS_INV_CAP : 0;
-		pub->account_id = (w->mask[slot] & ECS_PLAYER) ? w->account[slot] : 0;
-		if ((w->mask[slot] & ECS_PLAYER) != 0 || unit_body(w, slot))
-			pub->agent_version = w->agent_version[slot];
-		obj->caste_id = w->caste_id[slot];
-		if ((w->mask[slot] & (ECS_VITALS | ECS_IDENTITY)) == (ECS_VITALS | ECS_IDENTITY)) {
-			obj->agent_mark = 1;
-			obj->health = w->health[slot];
-			obj->thirst = w->thirst[slot];
-			obj->hunger = w->hunger[slot];
-			obj->actor_id = w->ident_actor[slot];
-		}
-		if (w->mask[slot] & ECS_NAME) {
-			pub->name_len = w->name_len[slot];
-			memcpy(pub->name, w->name[slot], pub->name_len);
-		}
+		project_object(w, slot, w->x[slot], w->y[slot], 0, &objects[nobj], &pubs[nobj]);
+		nobj++;
+	}
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+		int32_t x;
+		int32_t y;
+
+		if ((w->mask[slot] & ECS_POS) != 0 || !publishes_view(w, slot))
+			continue;
+		if (!carrier_cell(w, slot, &x, &y))
+			continue;
+		if (nobj >= PROTO_MAP6_OBJECT_CAP)
+			break;
+		project_object(w, slot, x, y, 1, &objects[nobj], &pubs[nobj]);
 		nobj++;
 	}
 	if (nobj < PROTO_MAP6_OBJECT_CAP) {
@@ -3375,6 +3455,8 @@ static void kind_word(uint32_t kind, char *dst, size_t cap)
 		word = "meat";
 	else if (kind == RULESET6_KIND_HALL)
 		word = "hall";
+	else if (kind == RULESET6_KIND_BAG)
+		word = "bag";
 	else if (kind == RULESET6_KIND_PLAYER)
 		word = "player";
 	else if (kind == RULESET6_KIND_DEAD_PLAYER)
@@ -3531,7 +3613,7 @@ static const char *terrain_word(uint32_t id)
 	if (id == PROTO_TERRAIN_WATER)
 		return "water";
 	if (id == PROTO_TERRAIN_COAST)
-		return "coast";
+		return "desert";
 	if (id == PROTO_TERRAIN_PLAINS)
 		return "plains";
 	if (id == PROTO_TERRAIN_FOREST)
@@ -3708,20 +3790,13 @@ static int token_designation(const struct proto_action *slot, uint16_t *kind)
 	return 1;
 }
 
-static int living_designation(uint16_t kind)
-{
-	return kind == (uint16_t)RULESET6_KIND_DEER_LIVE ||
-	       kind == (uint16_t)RULESET6_KIND_UNIT ||
-	       kind == (uint16_t)RULESET6_KIND_PLAYER;
-}
-
 /* Game master birth. target_id is caste.id. reserved1 is the owner
  * agent account. The designation is the last two token bytes.
- * Living designations are living deer 50, unit 40, and player 30.
- * All three store identity agent and a unit mind. Designation 30
- * on this path is the player designation. It is not an entered
- * player and it is not ECS_PLAYER. This does not read the
- * database and it does not write caste or worker_slot.
+ * Any designation except 0 is accepted. The body stores identity
+ * agent and a unit mind. Designation 30 on this path is the player
+ * designation. It is not an entered player and it is not ECS_PLAYER.
+ * This does not read the database and it does not write caste or
+ * worker_slot.
  */
 static void birth_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 			 const struct proto_action *slot)
@@ -3743,7 +3818,7 @@ static void birth_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	owner = slot->reserved1;
 	if (!actor_gm(w, who) || slot->target_id == 0 || slot->target_id > 2147483647ull ||
 	    owner < PROTO_AGENT_ACTOR_BASE || owner >= PROTO_PLAYER_OBJECT_BASE ||
-	    !token_designation(slot, &designation) || !living_designation(designation)) {
+	    !token_designation(slot, &designation) || designation == 0) {
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
 		return;
 	}
@@ -3784,24 +3859,17 @@ static void birth_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
 
+/* An even kind at or above 30 is living. The corpse is the next
+ * number. An odd kind is already a corpse. A hall, a bag, and meat
+ * sit below 30 and are refused. Kind 50 is the only quantity pile.
+ */
 static int corpse_kind(uint32_t kind, uint32_t *corpse, int *deer)
 {
-	if (kind == RULESET6_KIND_DEER_LIVE) {
-		*corpse = RULESET6_KIND_DEER;
-		*deer = 1;
-		return 1;
-	}
-	if (kind == RULESET6_KIND_UNIT) {
-		*corpse = RULESET6_KIND_DEAD_UNIT;
-		*deer = 0;
-		return 1;
-	}
-	if (kind == RULESET6_KIND_PLAYER) {
-		*corpse = RULESET6_KIND_DEAD_PLAYER;
-		*deer = 0;
-		return 1;
-	}
-	return 0;
+	if (kind < 30u || (kind & 1u) != 0)
+		return 0;
+	*corpse = kind + 1u;
+	*deer = kind == RULESET6_KIND_DEER_LIVE;
+	return 1;
 }
 
 static int mind_bound(const struct ecs_world *w, uint32_t slot)
@@ -3811,10 +3879,12 @@ static int mind_bound(const struct ecs_world *w, uint32_t slot)
 	return w->ident_actor[slot] != 0;
 }
 
-/* Game master. One living body on the cell. The log row is written
- * while the mind is still bound. Identity and vitals are then
- * cleared. The object id, the cell, and the pack stay. The result
- * target stays 0 so communication does not close a socket.
+/* Game master. One living body on the cell. A bound mind is not
+ * required. When a mind is bound, the log row names it and identity
+ * and vitals are then cleared. An empty body keeps a null
+ * target_actor_id and its missing identity is left alone. The
+ * object id, the cell, and the pack stay. The result target stays
+ * 0 so communication does not close a socket.
  */
 static void death_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 			 const struct proto_action *slot)
@@ -3849,24 +3919,29 @@ static void death_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	}
 	body = occ[0];
 	kind = (w->mask[body] & ECS_KIND) ? w->kind[body] : 0;
-	if (!corpse_kind(kind, &corpse, &deer) || !mind_bound(w, body)) {
+	if (!corpse_kind(kind, &corpse, &deer)) {
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
 		return;
 	}
-	dying = w->ident_actor[body];
 	id = w->id[body];
-	w->health[body] = 0;
+	dying = 0;
+	if (mind_bound(w, body)) {
+		dying = w->ident_actor[body];
+		w->health[body] = 0;
+	}
 	note_life(w, (uint16_t)SIM_EVENT_DEATH, slot->actor_id, w->id[who], 0,
 		  (w->mask[who] & ECS_KIND) ? w->kind[who] : 0, w->x[who], w->y[who], deer, 5,
 		  "death", id, dying, corpse);
-	w->mask[body] &= ~(ECS_VITALS | ECS_IDENTITY);
-	w->ident_kind[body] = 0;
-	w->ident_singleton[body] = 0;
-	w->ident_actor[body] = 0;
-	w->caste_len[body] = 0;
-	w->family_id[body] = 0;
-	w->caste_id[body] = 0;
-	memset(w->caste[body], 0, 32);
+	if (dying != 0) {
+		w->mask[body] &= ~(ECS_VITALS | ECS_IDENTITY);
+		w->ident_kind[body] = 0;
+		w->ident_singleton[body] = 0;
+		w->ident_actor[body] = 0;
+		w->caste_len[body] = 0;
+		w->family_id[body] = 0;
+		w->caste_id[body] = 0;
+		memset(w->caste[body], 0, 32);
+	}
 	ecs_set_kind(w, body, corpse);
 	if (deer) {
 		ecs_set_qty(w, body, 5);
@@ -3892,8 +3967,7 @@ static void create_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR, 0);
 		return;
 	}
-	if (!actor_gm(w, who) ||
-	    !afford_has(slot->actor_id, (uint16_t)PROTO_ACTION_CREATE, slot->target_id)) {
+	if (!actor_gm(w, who) || slot->target_id == 0 || slot->target_id > 0xffffffffull) {
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
 		return;
 	}
@@ -3914,8 +3988,14 @@ static void create_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 		ecs_set_name(w, spawned, "deer", 4);
 		ecs_set_qty(w, spawned, 5);
 		ecs_set_cap(w, spawned, 5);
-	} else {
+	} else if (kind == RULESET6_KIND_HALL) {
 		ecs_set_name(w, spawned, "hall", 4);
+		ecs_set_qty(w, spawned, 0);
+		ecs_set_cap(w, spawned, 100);
+		w->mask[spawned] |= ECS_INV;
+		w->inv_n[spawned] = 0;
+	} else if (kind == RULESET6_KIND_BAG) {
+		ecs_set_name(w, spawned, "bag", 3);
 		ecs_set_qty(w, spawned, 0);
 		ecs_set_cap(w, spawned, 100);
 		w->mask[spawned] |= ECS_INV;
