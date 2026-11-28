@@ -58,7 +58,7 @@ enum {
  * actor_id is the mind. caste_id and x, y are the writer's caste
  * and cell when the write has them. first_contact stores the
  * watcher as the primary body and the body seen as the target.
- * Designations are 10 deer corpse, 11 meat, 20 hall, 30 player,
+ * Designations are 51 deer corpse, 11 meat, 20 hall, 30 player,
  * 31 dead player, 40 unit, 41 dead unit, and 50 living deer.
  * 30 is the player. 40 is the unit. The column note is
  * historian/docs/architecture/schema.md.

@@ -6,7 +6,7 @@ The live store is one STR6 file. The cells section is MAP6 version 1. The entity
 
 A living body stores vitals (type 8) and identity (type 9) together, or it stores neither. A record with only one of those two fails the load. A deer corpse, a hall, meat, and a player or unit corpse omit both. A living deer stores both. The account component is the login account. Kind stays the designation. `family_id` on the identity record is written 0. It is not a family.
 
-Kinds are the macros in `protocol/rulesets/ruleset6.h`: deer corpse 10, meat 11, hall 20, player 30, dead player 31, unit 40, dead unit 41, living deer 50. Action ids are `protocol/queue/queue.h`. The actions this map offers are `afford_regs[]` in `ruleset6.c`.
+Kinds are the macros in `protocol/rulesets/ruleset6.h`: deer corpse 51, meat 11, hall 20, player 30, dead player 31, unit 40, dead unit 41, living deer 50. Action ids are `protocol/queue/queue.h`. The actions this map offers are `afford_regs[]` in `ruleset6.c`.
 
 ## Enter, leave, and movement
 
@@ -32,7 +32,7 @@ A capability's `world_version` is compared with the counter latched when the tic
 
 `afford_regs[]` also registers kick, destroy, death, scan, create, modify-terrain, pause, unpause, trace-mode, and trace-target. Kick, destroy, death, scan, create, and modify-terrain are offered to a game master. Create places a deer corpse or a hall on an empty enterable cell. Death turns one living body into its corpse and leaves the pack. Destroy removes the body and records each carried item before it. Modify-terrain sets terrain 1 through 5 and leaves occupants. Scan does not change the map. Pause is the switch in `set_persist`, not a store field. While the tick is paused, movement, harvest, deposit, withdraw, pickup, and drop are not afforded. Enter, leave, the trace commands, birth, `claim`, and those game-master edits still apply. Trace commands are offered only while `simulation_trace` is on. They do not change the map or the store.
 
-`PROTO_ACTION_CLAIM` is not in `afford_regs`. Communication posts it when a caste socket registers. The handler writes `owner_account` on every living unit of that caste and leaves every other entity as it is. It does not call `finish_action`, does not bump `world_version`, and does not write the store. A later birth still stamps the new body. Harvest still requires kind 10. A living deer is not a harvest target until death writes that corpse.
+`PROTO_ACTION_CLAIM` is not in `afford_regs`. Communication posts it when a caste socket registers. The handler writes `owner_account` on every living unit of that caste and leaves every other entity as it is. It does not call `finish_action`, does not bump `world_version`, and does not write the store. A later birth still stamps the new body. Harvest still requires kind 51. A living deer is not a harvest target until death writes that corpse.
 
 `legal_actions` on the hook still takes `const struct proto_map_chunk *`. This body casts that pointer to `struct proto_map6_chunk *`. `cell_count` is not at the same offset in the two headers. Do not read a MAP6 count through `proto_map_chunk`.
 
