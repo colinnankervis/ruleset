@@ -503,10 +503,10 @@ static void test_lives(const struct sim_ruleset *rs, void *image)
 	expect(ruleset6_test_gm(100, 102, gm) == 0, "plant gm");
 
 	expect(ruleset6_test_events_clear() == 0, "clear bad birth");
-	post_birth(rs, image, gm, owner, 11, (uint16_t)RULESET6_KIND_DEER, 100, 100, NULL);
+	post_birth(rs, image, gm, owner, 11, 0, 100, 100, NULL);
 	expect(ruleset6_test_last_result(&code, &target) == 0, "bad birth result");
-	expect(code == (uint16_t)PROTO_RESULT_NOT_AFFORDED, "carcass birth refused");
-	expect(count_kind((uint16_t)SIM_EVENT_BIRTH) == 0, "carcass birth logs nothing");
+	expect(code == (uint16_t)PROTO_RESULT_NOT_AFFORDED, "kind 0 birth refused");
+	expect(count_kind((uint16_t)SIM_EVENT_BIRTH) == 0, "kind 0 birth logs nothing");
 
 	expect(ruleset6_test_events_clear() == 0, "clear deer birth");
 	post_birth(rs, image, gm, owner, 11, (uint16_t)RULESET6_KIND_DEER_LIVE, 100, 100,
@@ -892,8 +892,9 @@ static void test_history(const struct sim_ruleset *rs, void *image)
 	       "same terrain writes nothing");
 }
 
-/* A player or a unit, living or dead, is not cargo. A dead player is
- * offered nothing, and destroying that corpse still names the account.
+/* A hall is not cargo. Every other kind is. A dead login player
+ * is offered nothing, and destroying that corpse still names the
+ * account. A living pack is a withdraw source.
  */
 static void test_cargo(const struct sim_ruleset *rs, void *image)
 {
@@ -904,57 +905,84 @@ static void test_cargo(const struct sim_ruleset *rs, void *image)
 	uint64_t packed = 0;
 	uint64_t meat = 0;
 	uint64_t mind = 0;
-	uint64_t bodies[4];
-	uint32_t kinds[4];
+	uint64_t hall = 0;
+	uint64_t body30 = 0;
+	uint64_t body40 = 0;
+	uint64_t body51 = 0;
+	uint64_t bag = 0;
 	uint32_t afford_n = 1;
 	uint16_t code = 0;
 	uint64_t target = 1;
-	uint32_t i;
+	uint32_t kind = 0;
+	uint64_t actor = 0;
+	uint32_t caste = 0;
+	uint32_t inv_n = 0;
+	int32_t qty = 0;
+	int minded = 0;
 
-	paint(180, 180, 184, 184, PROTO_TERRAIN_PLAINS);
+	paint(179, 179, 184, 184, PROTO_TERRAIN_PLAINS);
 	expect(ruleset6_test_gm(180, 180, player) == 0, "cargo player");
-	expect(ruleset6_test_place(RULESET6_KIND_HALL, NULL, 0, 181, 180, 0, 8, &bodies[0]) == 0,
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, NULL, 0, 181, 180, 0, 8, &hall) == 0,
 	       "cargo hall");
 	expect(ruleset6_test_unit(180, 181, 22, &unit) == 0, "cargo neighbor");
 	mind = PROTO_UNIT_ACTOR_BASE + unit;
-	kinds[0] = RULESET6_KIND_PLAYER;
-	kinds[1] = RULESET6_KIND_DEAD_PLAYER;
-	kinds[2] = RULESET6_KIND_UNIT;
-	kinds[3] = RULESET6_KIND_DEAD_UNIT;
-	expect(ruleset6_test_place(kinds[0], NULL, 0, 181, 181, 0, 0, &bodies[0]) == 0,
+	expect(ruleset6_test_place(RULESET6_KIND_PLAYER, NULL, 0, 181, 181, 0, 0, &body30) == 0,
 	       "place player body");
-	expect(ruleset6_test_place(kinds[1], NULL, 0, 182, 180, 0, 0, &bodies[1]) == 0,
-	       "place dead player");
-	expect(ruleset6_test_place(kinds[2], NULL, 0, 182, 181, 0, 0, &bodies[2]) == 0,
+	expect(ruleset6_test_place(RULESET6_KIND_UNIT, NULL, 0, 181, 179, 0, 0, &body40) == 0,
 	       "place unit body");
-	expect(ruleset6_test_place(kinds[3], NULL, 0, 182, 182, 0, 0, &bodies[3]) == 0,
-	       "place dead unit");
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 180, 179, 0, 0, &body51) == 0,
+	       "place deer corpse");
+	expect(ruleset6_test_place(RULESET6_KIND_BAG, NULL, 0, 179, 180, 0, 0, &bag) == 0,
+	       "place bag");
 	expect(ruleset6_test_give(player, RULESET6_KIND_UNIT, "body", 4, 1, &packed) == 0,
 	       "pack a unit");
 	expect(ruleset6_test_give(player, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0, "pack meat");
 	close_empty(rs, image);
-	for (i = 0; i < 4; i++) {
-		expect(!ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_PICKUP, bodies[i]),
-		       "body is not a pickup");
-		post_action(rs, image, player, (uint16_t)PROTO_ACTION_PICKUP, 181, 181, bodies[i]);
-		expect(ruleset6_test_last_result(&code, &target) == 0 &&
-			       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
-		       "pickup of a body is refused");
-	}
-	expect(!ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_DROP, packed),
-	       "unit is not a drop");
-	expect(!ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_DEPOSIT, packed),
-	       "unit is not a deposit");
-	post_action(rs, image, player, (uint16_t)PROTO_ACTION_DROP, 183, 180, packed);
+	expect(!ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_PICKUP, hall),
+	       "a hall is not a pickup");
+	post_action(rs, image, player, (uint16_t)PROTO_ACTION_PICKUP, 181, 180, hall);
 	expect(ruleset6_test_last_result(&code, &target) == 0 &&
 		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
-	       "drop of a unit is refused");
-	post_action(rs, image, player, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, packed);
-	expect(ruleset6_test_last_result(&code, &target) == 0 &&
-		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
-	       "deposit of a unit is refused");
-	expect(!ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_WITHDRAW, meat),
-	       "a living pack is not a withdraw source");
+	       "pickup of a hall is refused");
+	expect(ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_PICKUP, body30),
+	       "a player body is a pickup");
+	post_action(rs, image, player, (uint16_t)PROTO_ACTION_PICKUP, 181, 181, body30);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "pickup of a player body");
+	expect(ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_PICKUP, body40),
+	       "a unit body is a pickup");
+	post_action(rs, image, player, (uint16_t)PROTO_ACTION_PICKUP, 181, 179, body40);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "pickup of a unit body");
+	expect(ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_PICKUP, body51),
+	       "a deer corpse is a pickup");
+	post_action(rs, image, player, (uint16_t)PROTO_ACTION_PICKUP, 180, 179, body51);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "pickup of a deer corpse");
+	expect(ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_PICKUP, bag),
+	       "a bag is a pickup");
+	post_action(rs, image, player, (uint16_t)PROTO_ACTION_PICKUP, 179, 180, bag);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "pickup of a bag");
+	expect(ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_DROP, packed),
+	       "a carried unit is a drop");
+	post_action(rs, image, player, (uint16_t)PROTO_ACTION_DROP, 181, 181, packed);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "drop of a unit");
+	expect(ruleset6_test_body(packed, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       kind == RULESET6_KIND_UNIT,
+	       "dropped unit keeps its kind");
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(player, (uint16_t)PROTO_ACTION_DEPOSIT, body40),
+	       "a carried unit is a deposit");
+	post_action(rs, image, player, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, body40);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "deposit of a unit");
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_WITHDRAW, meat),
+	       "a living pack is a withdraw source");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_WITHDRAW, 0, 0, meat);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "withdraw from a living player");
 
 	expect(ruleset6_test_gm(184, 184, dead) == 0, "plant doomed player");
 	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 184, 184);
@@ -968,6 +996,439 @@ static void test_cargo(const struct sim_ruleset *rs, void *image)
 	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK &&
 		       target == dead,
 	       "destroying the corpse reports the account");
+}
+
+static int scan_has(const struct sim_ruleset *rs, void *image, uint64_t gm, int32_t x, int32_t y,
+		    const char *needle)
+{
+	struct proto_scan_text scan;
+
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_SCAN, x, y);
+	memset(&scan, 0, sizeof scan);
+	ruleset6_take_scan(&scan);
+	if (scan.nbytes == 0 || scan.nbytes > PROTO_SCAN_MAX)
+		return 0;
+	return strstr((char *)scan.bytes, needle) != NULL;
+}
+
+/* Create plants 51, 20, and 22 with their shapes, and every other
+ * kind as a bare body. Birth accepts that kind and attaches a mind.
+ * Death follows the even-kind rule. A bag is a deposit container.
+ */
+static void test_shapes(const struct sim_ruleset *rs, void *image)
+{
+	const struct proto_map6_chunk *chunk;
+	const struct proto_map_object *obj;
+	struct sim_event ev;
+	uint64_t gm = 42;
+	uint64_t owner = PROTO_AGENT_ACTOR_BASE + 9ull;
+	uint64_t meat = 0;
+	uint64_t bag = 0;
+	uint64_t hall = 0;
+	uint64_t empty40 = 0;
+	uint64_t empty50 = 0;
+	uint64_t empty32 = 0;
+	uint64_t born = 0;
+	uint64_t mind = 0;
+	uint64_t held = 0;
+	uint64_t inner = 0;
+	uint32_t kind = 0;
+	uint64_t actor = 0;
+	uint32_t caste = 0;
+	uint32_t inv_n = 0;
+	int32_t qty = 0;
+	int minded = 0;
+	uint16_t code = 0;
+	uint64_t target = 1;
+
+	paint(160, 160, 168, 169, PROTO_TERRAIN_PLAINS);
+	expect(ruleset6_test_set_terrain(160, 169, PROTO_TERRAIN_COAST) == 0, "paint desert");
+	expect(scan_has(rs, image, gm, 160, 169, "terrain 2 desert"), "desert word");
+
+	expect(ruleset6_test_events_clear() == 0, "clear create 0");
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 160, 160, 0);
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "create 0 refused");
+
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 160, 160, RULESET6_KIND_MEAT);
+	expect(ruleset6_test_last_result(&code, &meat) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "create meat");
+	chunk = image;
+	obj = designation_at(chunk, 160, 160, RULESET6_KIND_MEAT);
+	expect(obj != NULL, "meat published");
+	if (obj == NULL)
+		return;
+	meat = obj->object_id;
+	expect(ruleset6_test_body(meat, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       kind == RULESET6_KIND_MEAT && actor == 0 && inv_n == 0 &&
+		       qty == INT32_MIN && minded == 0,
+	       "meat is a bare body");
+	expect(scan_has(rs, image, gm, 160, 160, "pack 0\n") &&
+		       !scan_has(rs, image, gm, 160, 160, "pack 0/8"),
+	       "meat has no pack");
+
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 160, 161, RULESET6_KIND_BAG);
+	chunk = image;
+	obj = designation_at(chunk, 160, 161, RULESET6_KIND_BAG);
+	expect(obj != NULL && (obj->flags & (uint32_t)PROTO_OBJECT_TAKES_ONE) != 0, "bag flag");
+	if (obj == NULL)
+		return;
+	bag = obj->object_id;
+	expect(ruleset6_test_body(bag, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       kind == RULESET6_KIND_BAG && minded == 0 && inv_n == 0 && qty == 0,
+	       "bag stores no mind");
+	expect(scan_has(rs, image, gm, 160, 161, "bag ") &&
+		       scan_has(rs, image, gm, 160, 161, "pack 0/8"),
+	       "bag scan");
+
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 160, 164, RULESET6_KIND_UNIT);
+	chunk = image;
+	obj = designation_at(chunk, 160, 164, RULESET6_KIND_UNIT);
+	expect(obj != NULL && obj->actor_id == 0, "empty unit");
+	if (obj == NULL)
+		return;
+	empty40 = obj->object_id;
+	expect(ruleset6_test_events_clear() == 0, "clear empty death");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 160, 164);
+	expect(ruleset6_test_body(empty40, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       kind == RULESET6_KIND_DEAD_UNIT && minded == 0,
+	       "empty 40 becomes 41");
+	expect(take_kind((uint16_t)SIM_EVENT_DEATH, 0, &ev) == 0 && ev.have_target &&
+		       ev.target_id == empty40 && !ev.have_target_actor && ev.have_target_kind &&
+		       ev.target_kind == RULESET6_KIND_DEAD_UNIT && !ev.have_amount,
+	       "empty death names no mind");
+
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 160, 165, RULESET6_KIND_DEER_LIVE);
+	chunk = image;
+	obj = designation_at(chunk, 160, 165, RULESET6_KIND_DEER_LIVE);
+	expect(obj != NULL, "empty deer");
+	if (obj == NULL)
+		return;
+	empty50 = obj->object_id;
+	expect(ruleset6_test_events_clear() == 0, "clear empty deer death");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 160, 165);
+	expect(ruleset6_test_body(empty50, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       kind == RULESET6_KIND_DEER && qty == 5 && minded == 0,
+	       "empty 50 becomes 51");
+	expect(take_kind((uint16_t)SIM_EVENT_DEATH, 0, &ev) == 0 && !ev.have_target_actor &&
+		       ev.have_amount && ev.amount == 5,
+	       "empty deer death still counts 5");
+
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 160, 166, 32);
+	chunk = image;
+	obj = designation_at(chunk, 160, 166, 32u);
+	expect(obj != NULL, "kind 32");
+	if (obj == NULL)
+		return;
+	empty32 = obj->object_id;
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 160, 166);
+	expect(ruleset6_test_body(empty32, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       kind == 33u && minded == 0,
+	       "32 becomes 33");
+
+	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 160, 167, RULESET6_KIND_DEAD_PLAYER);
+	expect(ruleset6_test_events_clear() == 0, "clear odd death");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 160, 167);
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "odd corpse death refused");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 160, 161);
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "bag death refused");
+	expect(ruleset6_test_body(bag, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       kind == RULESET6_KIND_BAG,
+	       "bag stays a bag");
+
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(gm, (uint16_t)PROTO_ACTION_CREATE, 0),
+	       "create stays offered");
+	expect(!ruleset6_test_afford_has(gm, (uint16_t)PROTO_ACTION_CREATE, RULESET6_KIND_DEER),
+	       "create has no designation menu");
+
+	expect(ruleset6_test_events_clear() == 0, "clear bag birth");
+	post_birth(rs, image, gm, owner, 14, (uint16_t)RULESET6_KIND_BAG, 161, 160, NULL);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "bag birth");
+	chunk = image;
+	obj = designation_at(chunk, 161, 160, RULESET6_KIND_BAG);
+	expect(obj != NULL && obj->object_id < PROTO_PLAYER_OBJECT_BASE && obj->actor_id != 0,
+	       "born bag is a minded body");
+	if (obj == NULL)
+		return;
+	born = obj->object_id;
+	expect(ruleset6_test_body(born, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       minded == 1 && actor == PROTO_UNIT_ACTOR_BASE + born,
+	       "bag birth attaches a mind");
+	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 161, 160);
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "minded bag does not die");
+
+	post_birth(rs, image, gm, owner, 15, (uint16_t)RULESET6_KIND_PLAYER, 161, 161, NULL);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "birth 30");
+	chunk = image;
+	obj = designation_at(chunk, 161, 161, RULESET6_KIND_PLAYER);
+	expect(obj != NULL && obj->object_id < PROTO_PLAYER_OBJECT_BASE && obj->actor_id != 0,
+	       "birth 30 is not a login body");
+
+	/* 160,162 sees the bag at 160,161 and not the born bag at 161,160.
+	 * Account 7 stands on 161,162, one step from that unit.
+	 */
+	expect(ruleset6_test_gm(161, 162, 7) == 0, "pocket player");
+	expect(ruleset6_test_give(7, RULESET6_KIND_MEAT, "meat", 4, 1, &held) == 0, "pocket meat");
+	expect(ruleset6_test_unit(160, 162, 16, &born) == 0, "deposit unit");
+	mind = PROTO_UNIT_ACTOR_BASE + born;
+	close_empty(rs, image);
+	expect(!ruleset6_test_afford_has(7, (uint16_t)PROTO_ACTION_WITHDRAW, held),
+	       "a pack is not its own withdraw source");
+	post_action(rs, image, 7, (uint16_t)PROTO_ACTION_WITHDRAW, 0, 0, held);
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "self withdraw refused");
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_WITHDRAW, held),
+	       "a living player pack is a withdraw source");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_WITHDRAW, 0, 0, held);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "withdraw from a living player");
+	expect(ruleset6_test_body(born, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       inv_n == 1,
+	       "unit holds the meat");
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_DEPOSIT, held),
+	       "one bag offers deposit");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, held);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "deposit into a bag");
+	expect(ruleset6_test_body(bag, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       inv_n == 1,
+	       "bag holds the meat");
+
+	expect(ruleset6_test_give(7, RULESET6_KIND_MEAT, "meat", 4, 1, &inner) == 0, "second meat");
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_WITHDRAW, inner),
+	       "second meat is in the living pack");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_WITHDRAW, 0, 0, inner);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "withdraw the second meat");
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, "hall", 4, 161, 163, 0, 100, &hall) == 0,
+	       "second container");
+	close_empty(rs, image);
+	expect(!ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_DEPOSIT, inner),
+	       "two containers suppress deposit");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, inner);
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "deposit refused while two containers stand");
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_PICKUP, bag),
+	       "the bag is still a pickup");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_PICKUP, 160, 161, bag);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "pickup of the bag");
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_DEPOSIT, bag),
+	       "the hall takes the bag");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, bag);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "deposit the bag into the hall");
+	expect(ruleset6_test_body(hall, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       inv_n == 1,
+	       "hall holds the bag");
+	expect(ruleset6_test_unit(160, 163, 17, &born) == 0, "neighbor unit");
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_WITHDRAW, bag),
+	       "withdraw names the bag in the hall");
+	expect(!ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_WITHDRAW, held),
+	       "withdraw does not name meat inside the bag");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_WITHDRAW, 0, 0, held);
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "nested meat stays in the bag");
+	expect(ruleset6_test_afford_has(PROTO_UNIT_ACTOR_BASE + born, (uint16_t)PROTO_ACTION_WITHDRAW,
+				       inner),
+	       "a living unit pack is a withdraw source");
+	post_action(rs, image, PROTO_UNIT_ACTOR_BASE + born, (uint16_t)PROTO_ACTION_WITHDRAW, 0, 0,
+		    inner);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "withdraw from a living unit");
+	expect(ruleset6_test_body(born, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       inv_n == 1,
+	       "neighbor holds the meat");
+}
+
+static const struct proto_map6_publish *map6_publish(const struct proto_map6_chunk *chunk)
+{
+	const struct proto_map6_tail *tail = map6_tail(chunk);
+	const struct proto_map6_pub *pubs = (const struct proto_map6_pub *)(tail + 1);
+	const struct proto_map6_result *results =
+		(const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	const struct proto_map6_affords *affords =
+		(const struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
+	const struct proto_map6_cargos *cargos = (const struct proto_map6_cargos *)(affords + 1);
+
+	return (const struct proto_map6_publish *)(cargos + 1);
+}
+
+/* 1 when an object add, replace, or remove names id. -1 is a bad block. */
+static int delta_names(const struct proto_map6_chunk *chunk, uint64_t id, int *removed)
+{
+	const struct proto_map6_publish *block = map6_publish(chunk);
+	uint32_t off = 0;
+	uint32_t k;
+	int hit = 0;
+
+	if (removed != NULL)
+		*removed = 0;
+	if (block->kind != (uint32_t)PROTO_PUBLISH_DELTA)
+		return -1;
+	for (k = 0; k < block->op_count; k++) {
+		struct proto_delta_op op;
+		uint64_t body = 0;
+
+		if (off > block->op_bytes || sizeof op > block->op_bytes - off)
+			return -1;
+		memcpy(&op, block->ops + off, sizeof op);
+		off += (uint32_t)sizeof op;
+		if (op.reserved != 0 || op.nbytes > block->op_bytes - off)
+			return -1;
+		if ((op.code == (uint16_t)PROTO_DELTA_OBJECT_ADD ||
+		     op.code == (uint16_t)PROTO_DELTA_OBJECT_REPLACE ||
+		     op.code == (uint16_t)PROTO_DELTA_OBJECT_REMOVE) &&
+		    op.nbytes >= sizeof body) {
+			memcpy(&body, block->ops + off, sizeof body);
+			if (body == id) {
+				hit = 1;
+				if (removed != NULL &&
+				    op.code == (uint16_t)PROTO_DELTA_OBJECT_REMOVE)
+					*removed = 1;
+			}
+		}
+		off += op.nbytes;
+	}
+	if (off != block->op_bytes)
+		return -1;
+	return hit;
+}
+
+/* A carried login and a carried unit are published at the positioned
+ * holder. A bag with no cell walks out to whoever holds the bag.
+ * The map delta removes the body once and then leaves it alone.
+ */
+static void test_carried_view(const struct sim_ruleset *rs, void *image)
+{
+	const struct proto_map6_chunk *chunk;
+	const struct proto_map_object *obj;
+	uint64_t account = 6;
+	uint64_t body;
+	uint64_t carrier = 0;
+	uint64_t other = 0;
+	uint64_t guest = 0;
+	uint64_t bag = 0;
+	uint64_t meat = 0;
+	uint64_t mind;
+	int32_t x = 0;
+	int32_t y = 0;
+	int removed = 0;
+	uint16_t code = 0;
+	uint64_t target = 1;
+
+	body = PROTO_PLAYER_OBJECT_BASE + account;
+	paint(120, 120, 126, 126, PROTO_TERRAIN_PLAINS);
+	expect(ruleset6_test_gm(122, 122, account) == 0, "carried player");
+	expect(ruleset6_test_unit(122, 123, 23, &carrier) == 0, "carrying unit");
+	expect(ruleset6_test_give(account, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0,
+	       "meat in the player pack");
+	mind = PROTO_UNIT_ACTOR_BASE + carrier;
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_PICKUP, body),
+	       "the player is a pickup");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, body);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "pickup of the player");
+	chunk = image;
+	obj = map6_object(chunk, body);
+	expect(obj != NULL && obj->x == 122 && obj->y == 123 && obj->actor_id == account &&
+		       obj->flags == (uint32_t)PROTO_OBJECT_CARRIED,
+	       "player view sits on the unit");
+	expect(map6_object(chunk, meat) == NULL, "meat is not a view");
+	close_empty(rs, image);
+	chunk = image;
+	expect(delta_names(chunk, body, &removed) == 1 && removed == 1,
+	       "pickup removes the player from the map");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_D, 0, 0, 0);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "carrier steps");
+	expect(ruleset6_test_at(carrier, &x, &y) == 0 && x == 123 && y == 123, "unit stepped east");
+	chunk = image;
+	obj = map6_object(chunk, body);
+	expect(obj != NULL && obj->x == 123 && obj->y == 123 &&
+		       obj->flags == (uint32_t)PROTO_OBJECT_CARRIED,
+	       "player view follows the unit");
+	close_empty(rs, image);
+	chunk = image;
+	expect(delta_names(chunk, body, &removed) == 0, "the carried player stays off the map");
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_DROP, body),
+	       "the player is a drop");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_DROP, 122, 122, body);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "drop of the player");
+	chunk = image;
+	obj = map6_object(chunk, body);
+	expect(obj != NULL && obj->x == 122 && obj->y == 122 && obj->flags == 0,
+	       "a dropped player has its own cell");
+
+	close_empty(rs, image);
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, body);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "pickup of the player again");
+	expect(ruleset6_test_place(RULESET6_KIND_BAG, NULL, 0, 124, 123, 0, 0, &bag) == 0,
+	       "place carried bag");
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(mind, (uint16_t)PROTO_ACTION_DEPOSIT, body),
+	       "the bag takes the player");
+	post_action(rs, image, mind, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, body);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "deposit of the player");
+	chunk = image;
+	obj = map6_object(chunk, body);
+	expect(obj != NULL && obj->x == 124 && obj->y == 123 &&
+		       obj->flags == (uint32_t)PROTO_OBJECT_CARRIED,
+	       "player view sits on the bag");
+	expect(ruleset6_test_unit(124, 124, 24, &other) == 0, "bag carrier");
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(PROTO_UNIT_ACTOR_BASE + other, (uint16_t)PROTO_ACTION_PICKUP,
+					bag),
+	       "the bag is a pickup");
+	post_action(rs, image, PROTO_UNIT_ACTOR_BASE + other, (uint16_t)PROTO_ACTION_PICKUP, 0, 0,
+		    bag);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "pickup of the bag");
+	chunk = image;
+	obj = map6_object(chunk, body);
+	expect(obj != NULL && obj->x == 124 && obj->y == 124 &&
+		       obj->flags == (uint32_t)PROTO_OBJECT_CARRIED,
+	       "player view walks out to the bag carrier");
+	expect(map6_object(chunk, bag) == NULL, "a mindless bag is not a view");
+	expect(map6_object(chunk, meat) == NULL, "nested meat is not a view");
+
+	expect(ruleset6_test_unit(126, 120, 25, &other) == 0, "unit carrier");
+	expect(ruleset6_test_unit(126, 121, 26, &guest) == 0, "carried unit");
+	close_empty(rs, image);
+	expect(ruleset6_test_afford_has(PROTO_UNIT_ACTOR_BASE + other, (uint16_t)PROTO_ACTION_PICKUP,
+					guest),
+	       "the unit is a pickup");
+	post_action(rs, image, PROTO_UNIT_ACTOR_BASE + other, (uint16_t)PROTO_ACTION_PICKUP, 0, 0,
+		    guest);
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "pickup of the unit");
+	chunk = image;
+	obj = map6_object(chunk, guest);
+	expect(obj != NULL && obj->x == 126 && obj->y == 120 &&
+		       obj->actor_id == PROTO_UNIT_ACTOR_BASE + guest &&
+		       obj->flags == (uint32_t)PROTO_OBJECT_CARRIED,
+	       "unit view sits on its carrier");
 }
 
 int main(void)
@@ -1032,6 +1493,8 @@ int main(void)
 	test_lives(rs, image);
 	test_history(rs, image);
 	test_cargo(rs, image);
+	test_shapes(rs, image);
+	test_carried_view(rs, image);
 
 	rs->set_persist(1);
 	expect(rs->save(image, &saved, &saved_n) == 0 && saved != NULL, "save");
