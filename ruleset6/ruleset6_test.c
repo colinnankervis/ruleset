@@ -1431,6 +1431,107 @@ static void test_carried_view(const struct sim_ruleset *rs, void *image)
 	       "unit view sits on its carrier");
 }
 
+static const struct proto_map6_cell *gen_cell(const unsigned char *store, uint32_t x, uint32_t y)
+{
+	const struct proto_map6_cell *cells =
+		(const struct proto_map6_cell *)(store + 64 + sizeof(struct proto_map6_chunk));
+
+	return &cells[y * 200u + x];
+}
+
+static void test_generate(const struct sim_ruleset *rs)
+{
+	unsigned char *a = NULL;
+	unsigned char *b = NULL;
+	unsigned char *c = NULL;
+	size_t an = 0;
+	size_t bn = 0;
+	size_t cn = 0;
+	uint8_t paint[100];
+	uint8_t north[200];
+	uint8_t bad_edge[200];
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	uint32_t i;
+	FILE *fp;
+	const char *path = "/tmp/ruleset6-generate.str";
+
+	expect(rs->generate != NULL, "generate hook");
+	expect(rs->generate(9, 0, NULL, NULL, NULL, NULL, NULL, &a, &an) == 0 && a != NULL, "noise");
+	expect(rs->generate(9, 0, NULL, NULL, NULL, NULL, NULL, &b, &bn) == 0, "noise again");
+	expect(an == bn && memcmp(a, b, an) == 0, "noise stable");
+	memset(paint, 0, sizeof paint);
+	expect(rs->generate(9, 0, paint, NULL, NULL, NULL, NULL, &c, &cn) == 0, "empty paint");
+	expect(an != cn || memcmp(a, c, an) != 0, "paint is not noise");
+	free(a);
+	free(b);
+	free(c);
+	a = NULL;
+	paint[0] = 9;
+	expect(rs->generate(1, 0, paint, NULL, NULL, NULL, NULL, &a, &an) != 0 && a == NULL,
+	       "bad paint");
+	memset(paint, PROTO_TERRAIN_PLAINS, sizeof paint);
+	expect(rs->generate(3, 1, paint, NULL, NULL, NULL, NULL, &a, &an) == 0, "all plains");
+	expect(gen_cell(a, 0, 0)->terrain_id == PROTO_TERRAIN_PLAINS, "plains corner");
+	expect(gen_cell(a, 100, 100)->terrain_id == PROTO_TERRAIN_PLAINS ||
+		       gen_cell(a, 100, 100)->terrain_id == PROTO_TERRAIN_FOREST,
+	       "plains clump");
+	free(a);
+	a = NULL;
+	memset(paint, PROTO_TERRAIN_PLAINS, sizeof paint);
+	paint[5 * 10 + 5] = PROTO_TERRAIN_MOUNTAIN;
+	expect(rs->generate(3, 0, paint, NULL, NULL, NULL, NULL, &a, &an) == 0, "one mountain");
+	expect(gen_cell(a, 5 * 20 + 10, 5 * 20 + 10)->terrain_id == PROTO_TERRAIN_MOUNTAIN,
+	       "mountain center");
+	expect(gen_cell(a, 5 * 20, 5 * 20)->terrain_id == PROTO_TERRAIN_PLAINS, "mountain rim");
+	free(a);
+	a = NULL;
+	memset(paint, PROTO_TERRAIN_PLAINS, sizeof paint);
+	paint[0] = PROTO_TERRAIN_WATER;
+	expect(rs->generate(3, 0, paint, NULL, NULL, NULL, NULL, &a, &an) == 0, "shore");
+	expect(gen_cell(a, 10, 10)->terrain_id == PROTO_TERRAIN_WATER, "water block");
+	expect(gen_cell(a, 20, 10)->terrain_id == PROTO_TERRAIN_COAST, "desert band");
+	for (i = 0; i < 200u * 200u; i++) {
+		const struct proto_map6_cell *cell = gen_cell(a, i % 200u, i / 200u);
+		uint32_t x = i % 200u;
+		uint32_t y = i / 200u;
+
+		if (cell->terrain_id != PROTO_TERRAIN_MOUNTAIN)
+			continue;
+		if ((x > 0 && gen_cell(a, x - 1u, y)->terrain_id == PROTO_TERRAIN_WATER) ||
+		    (x + 1u < 200u && gen_cell(a, x + 1u, y)->terrain_id == PROTO_TERRAIN_WATER) ||
+		    (y > 0 && gen_cell(a, x, y - 1u)->terrain_id == PROTO_TERRAIN_WATER) ||
+		    (y + 1u < 200u && gen_cell(a, x, y + 1u)->terrain_id == PROTO_TERRAIN_WATER))
+			expect(0, "mountain touches water");
+	}
+	free(a);
+	a = NULL;
+	memset(paint, PROTO_TERRAIN_PLAINS, sizeof paint);
+	memset(north, PROTO_TERRAIN_FOREST, sizeof north);
+	expect(rs->generate(3, 0, paint, north, NULL, NULL, NULL, &a, &an) == 0, "north edge");
+	expect(gen_cell(a, 0, 0)->terrain_id == PROTO_TERRAIN_FOREST, "north west");
+	expect(gen_cell(a, 199, 0)->terrain_id == PROTO_TERRAIN_FOREST, "north east");
+	memset(bad_edge, PROTO_TERRAIN_PLAINS, sizeof bad_edge);
+	bad_edge[3] = 0;
+	expect(rs->generate(3, 0, paint, bad_edge, NULL, NULL, NULL, &b, &bn) != 0 && b == NULL,
+	       "bad edge");
+	fp = fopen(path, "wb");
+	expect(fp != NULL, "gen file");
+	if (fp != NULL) {
+		expect(fwrite(a, 1, an, fp) == an, "gen write");
+		fclose(fp);
+		expect(rs->load(path, &image, &nbytes) == 0 && image != NULL, "gen load");
+		if (image != NULL) {
+			const struct proto_map6_chunk *chunk = image;
+
+			expect(chunk->cell_count == 40000u, "gen cells");
+			expect(chunk->world_gen == 3u, "gen seed");
+			free(image);
+		}
+	}
+	free(a);
+}
+
 int main(void)
 {
 	const char *path = "/home/gamed/testgame7/sim/testgame7_200x200.str";
@@ -1512,6 +1613,7 @@ int main(void)
 
 	free(saved);
 	free(image);
+	test_generate(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d failed\n", fails);
 		return 1;

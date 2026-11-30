@@ -19,6 +19,20 @@ The value `objects` is not accepted. Belief-map files are not this library. Comm
 
 `family_id` remains on the identity record. It is not a family, and this library does not keep a family store.
 
+## Scaffold (unbuilt)
+
+The built world stays one rectangle and one STR6 file. The scaffold phase keeps Ruleset 6 as the leaf. Each present leaf is one STR6, MAP6 cells and OBJ6 entities, side 200, the same load checks as this note. Terrain is water through mountain. Terrain 0 is not stored. There is no elevation.
+
+`root_store_location` names a directory. `scaffold` is the header. `leaf/<index>.str` is that leaf. The header geometry is `protocol/docs/architecture/scaffold.md`. `load` reads one leaf file into that leaf. A missing file leaves the leaf absent. `save` copies one dirty leaf. The simulation flush thread writes that buffer. A crossing renames the source file first and the destination file second. A crash between those renames drops the actor who was in flight and does not leave two copies. The cell watermark is that leaf's tick.
+
+A destination in another leaf uses the same enterable-cell predicate once that leaf is present. Water, mountain, and another body still refuse the step. Harvest and the other Chebyshev-1 actions whose target sits across the edge are legal only when that predicate passes. Which thread applies the source and which applies the target is `simulation/docs/architecture/simulation-daemon.md`.
+
+`generate` is on the ruleset export. It does not touch the live world. The inputs are the scaffold seed, the leaf index, a 10×10 coarse paint, and the published edges of neighbors that are already present. A NULL paint is the noise fill. A paint cell of 0 means unpainted. It is not a stored terrain. The function returns one STR6. The same seed and the same inputs return the same bytes. Loading a scaffold directory is not built. This call only builds the bytes.
+
+The coarse grid divides the 200 side into cells of 20. An unpainted cell becomes water, plains, or forest from a hash of the seed and the coarse coordinate. The interior of a painted cell keeps that terrain. Forest grows a few plains clearings. Plains grows a few forest clumps. A clump does not cross a coarse edge painted as another type. Water against land writes a desert band of one or two cells on the land side. Mountain does not touch water. Desert and then plains sit between them, and mountain stays inset so the shore stays walkable. Terrain 2 is desert. The macro remains `PROTO_TERRAIN_COAST`. One majority pass then replaces a cell whose four neighbors are a different terrain. An authored neighbor edge replaces the generated cells on that edge. An absent neighbor does not. The shared edge of two absent leaves is a function of the seed and the two indexes, so the border does not depend on which leaf was generated first.
+
+A file on disk is the leaf from then on. `generate` is not called again for that index. `map_creator` is the offline caller. Simulation is the runtime caller. Simulation does not link `map_creator`.
+
 ## Out of scope
 
-Message-host, team tables, desire and intent routing, designation-based expiry of remembered objects, and map hierarchy.
+Message-host, team tables, desire and intent routing, designation-based expiry of remembered objects, columnar branch records, and voxel leaves.
