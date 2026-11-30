@@ -47,3 +47,5 @@ The ruleset reports the fact and returns. Rank and the history cutoff live in th
 Belief maps and the message process are outside this library.
 
 Ruleset 6 is the only store and the floor. The file is one STR6. A later ruleset is another archive and another export.
+
+The unbuilt scaffold keeps this export as the leaf image. One STR6 file is one leaf. `generate` is on this export and fills a buffer. It is specified in `map6.md`. A leaf that already has a file is loaded and is not generated again. Simulation does not call `generate` yet. `map_creator` calls it and does not own a second copy.

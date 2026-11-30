@@ -5748,6 +5748,367 @@ static int ruleset6_legal(const struct proto_map_chunk *image, uint64_t observer
 				  count);
 }
 
+/* Coarse paint is 10 by 10. Each cell covers a 20 by 20 block.
+ * 0 is unpainted. NULL paint is the noise sprinkle.
+ */
+#define RULESET6_COARSE 10u
+#define RULESET6_BLOCK 20u
+#define RULESET6_PAINT 100u
+
+static uint64_t gen_mix(uint64_t x)
+{
+	x ^= x >> 30;
+	x *= 0xbf58476d1ce4e5b9ULL;
+	x ^= x >> 27;
+	x *= 0x94d049bb133111ebULL;
+	x ^= x >> 31;
+	return x;
+}
+
+static int gen_terrain(uint8_t t)
+{
+	return t >= PROTO_TERRAIN_WATER && t <= PROTO_TERRAIN_MOUNTAIN;
+}
+
+static uint8_t gen_pick(uint64_t seed, uint32_t leaf, uint32_t cx, uint32_t cy)
+{
+	static const uint8_t pick[3] = {
+		PROTO_TERRAIN_WATER, PROTO_TERRAIN_PLAINS, PROTO_TERRAIN_FOREST
+	};
+	uint64_t h;
+
+	h = gen_mix(seed ^ (0x9E3779B97F4A7C15ULL * ((uint64_t)leaf + 1u)) ^
+		    ((uint64_t)cx << 32) ^ cy);
+	return pick[h % 3u];
+}
+
+static void gen_blocks(uint8_t *g, const uint8_t coarse[RULESET6_COARSE][RULESET6_COARSE],
+		       uint64_t seed, uint32_t leaf)
+{
+	uint32_t cy;
+	uint32_t cx;
+
+	for (cy = 0; cy < RULESET6_COARSE; cy++) {
+		for (cx = 0; cx < RULESET6_COARSE; cx++) {
+			uint8_t base = coarse[cy][cx];
+			uint64_t h = gen_mix(seed ^ (0x100000001B3ULL * ((uint64_t)leaf + 1u)) ^
+					     ((uint64_t)cx << 40) ^ ((uint64_t)cy << 16));
+			int c1x = (int)(h % RULESET6_BLOCK);
+			int c1y = (int)((h >> 8) % RULESET6_BLOCK);
+			int c2x = (int)((h >> 16) % RULESET6_BLOCK);
+			int c2y = (int)((h >> 24) % RULESET6_BLOCK);
+			uint32_t y;
+			uint32_t x;
+
+			for (y = 0; y < RULESET6_BLOCK; y++) {
+				for (x = 0; x < RULESET6_BLOCK; x++) {
+					uint8_t t = base;
+					int dx1 = (int)x - c1x;
+					int dy1 = (int)y - c1y;
+					int dx2 = (int)x - c2x;
+					int dy2 = (int)y - c2y;
+					int clump = dx1 * dx1 + dy1 * dy1 <= 9 ||
+						    dx2 * dx2 + dy2 * dy2 <= 9;
+
+					if (base == PROTO_TERRAIN_FOREST && clump)
+						t = PROTO_TERRAIN_PLAINS;
+					else if (base == PROTO_TERRAIN_PLAINS && clump)
+						t = PROTO_TERRAIN_FOREST;
+					g[(cy * RULESET6_BLOCK + y) * RULESET6_SIDE +
+					  (cx * RULESET6_BLOCK + x)] = t;
+				}
+			}
+		}
+	}
+}
+
+static void gen_inset_mountains(uint8_t *g,
+				const uint8_t coarse[RULESET6_COARSE][RULESET6_COARSE])
+{
+	uint32_t cy;
+	uint32_t cx;
+
+	for (cy = 0; cy < RULESET6_COARSE; cy++) {
+		for (cx = 0; cx < RULESET6_COARSE; cx++) {
+			uint32_t y;
+			uint32_t x;
+
+			if (coarse[cy][cx] != PROTO_TERRAIN_MOUNTAIN)
+				continue;
+			for (y = 0; y < RULESET6_BLOCK; y++) {
+				for (x = 0; x < RULESET6_BLOCK; x++) {
+					if (x < 2u || y < 2u || x >= RULESET6_BLOCK - 2u ||
+					    y >= RULESET6_BLOCK - 2u)
+						g[(cy * RULESET6_BLOCK + y) * RULESET6_SIDE +
+						  (cx * RULESET6_BLOCK + x)] = PROTO_TERRAIN_PLAINS;
+				}
+			}
+		}
+	}
+}
+
+static int gen_water_dist(const uint8_t *src, int x, int y, int maxd)
+{
+	int best = 0;
+	int dy;
+
+	for (dy = -maxd; dy <= maxd; dy++) {
+		int dx;
+
+		for (dx = -maxd; dx <= maxd; dx++) {
+			int nx = x + dx;
+			int ny = y + dy;
+			int man = dx < 0 ? -dx : dx;
+
+			man += dy < 0 ? -dy : dy;
+			if (man == 0 || man > maxd)
+				continue;
+			if (nx < 0 || ny < 0 || nx >= RULESET6_SIDE || ny >= RULESET6_SIDE)
+				continue;
+			if (src[(uint32_t)ny * RULESET6_SIDE + (uint32_t)nx] != PROTO_TERRAIN_WATER)
+				continue;
+			if (best == 0 || man < best)
+				best = man;
+		}
+	}
+	return best;
+}
+
+static int gen_coast(uint8_t *g)
+{
+	uint8_t *src = malloc((size_t)RULESET6_SIDE * RULESET6_SIDE);
+	uint32_t y;
+
+	if (src == NULL)
+		return -1;
+	memcpy(src, g, (size_t)RULESET6_SIDE * RULESET6_SIDE);
+	for (y = 0; y < RULESET6_SIDE; y++) {
+		uint32_t x;
+
+		for (x = 0; x < RULESET6_SIDE; x++) {
+			uint8_t t = src[y * RULESET6_SIDE + x];
+			int dist;
+
+			if (t == PROTO_TERRAIN_WATER)
+				continue;
+			dist = gen_water_dist(src, (int)x, (int)y, 2);
+			if (dist == 0)
+				continue;
+			if (t == PROTO_TERRAIN_MOUNTAIN) {
+				if (dist == 1)
+					g[y * RULESET6_SIDE + x] = PROTO_TERRAIN_PLAINS;
+				continue;
+			}
+			g[y * RULESET6_SIDE + x] = PROTO_TERRAIN_COAST;
+		}
+	}
+	free(src);
+	return 0;
+}
+
+static int gen_majority(uint8_t *g)
+{
+	uint8_t *src = malloc((size_t)RULESET6_SIDE * RULESET6_SIDE);
+	uint32_t y;
+
+	if (src == NULL)
+		return -1;
+	memcpy(src, g, (size_t)RULESET6_SIDE * RULESET6_SIDE);
+	for (y = 1; y < RULESET6_SIDE - 1u; y++) {
+		uint32_t x;
+
+		for (x = 1; x < RULESET6_SIDE - 1u; x++) {
+			uint8_t n = src[(y - 1u) * RULESET6_SIDE + x];
+			uint8_t s = src[(y + 1u) * RULESET6_SIDE + x];
+			uint8_t w = src[y * RULESET6_SIDE + (x - 1u)];
+			uint8_t e = src[y * RULESET6_SIDE + (x + 1u)];
+
+			if (n == s && s == w && w == e && n != src[y * RULESET6_SIDE + x])
+				g[y * RULESET6_SIDE + x] = n;
+		}
+	}
+	free(src);
+	return 0;
+}
+
+static int gen_repair_shore(uint8_t *g)
+{
+	uint8_t *src = malloc((size_t)RULESET6_SIDE * RULESET6_SIDE);
+	uint32_t y;
+
+	if (src == NULL)
+		return -1;
+	memcpy(src, g, (size_t)RULESET6_SIDE * RULESET6_SIDE);
+	for (y = 0; y < RULESET6_SIDE; y++) {
+		uint32_t x;
+
+		for (x = 0; x < RULESET6_SIDE; x++) {
+			uint8_t t = src[y * RULESET6_SIDE + x];
+			int water = 0;
+
+			if (t == PROTO_TERRAIN_WATER)
+				continue;
+			if (y > 0 && src[(y - 1u) * RULESET6_SIDE + x] == PROTO_TERRAIN_WATER)
+				water = 1;
+			if (y + 1u < RULESET6_SIDE &&
+			    src[(y + 1u) * RULESET6_SIDE + x] == PROTO_TERRAIN_WATER)
+				water = 1;
+			if (x > 0 && src[y * RULESET6_SIDE + (x - 1u)] == PROTO_TERRAIN_WATER)
+				water = 1;
+			if (x + 1u < RULESET6_SIDE &&
+			    src[y * RULESET6_SIDE + (x + 1u)] == PROTO_TERRAIN_WATER)
+				water = 1;
+			if (!water)
+				continue;
+			g[y * RULESET6_SIDE + x] =
+				t == PROTO_TERRAIN_MOUNTAIN ? PROTO_TERRAIN_PLAINS : PROTO_TERRAIN_COAST;
+		}
+	}
+	free(src);
+	return 0;
+}
+
+static int gen_edge(uint8_t *g, const uint8_t *edge, int side)
+{
+	uint32_t i;
+
+	if (edge == NULL)
+		return 0;
+	for (i = 0; i < RULESET6_SIDE; i++) {
+		if (!gen_terrain(edge[i]))
+			return -1;
+	}
+	for (i = 0; i < RULESET6_SIDE; i++) {
+		if (side == 0)
+			g[i] = edge[i];
+		else if (side == 1)
+			g[i * RULESET6_SIDE + (RULESET6_SIDE - 1u)] = edge[i];
+		else if (side == 2)
+			g[(RULESET6_SIDE - 1u) * RULESET6_SIDE + i] = edge[i];
+		else
+			g[i * RULESET6_SIDE] = edge[i];
+	}
+	return 0;
+}
+
+static int gen_store(const uint8_t *g, uint64_t seed, unsigned char **bytes, size_t *nbytes)
+{
+	size_t cells_n = sizeof(struct proto_map6_chunk) +
+			 (size_t)RULESET6_SIDE * RULESET6_SIDE * sizeof(struct proto_map6_cell);
+	size_t ents_n = sizeof(struct proto_obj6_chunk);
+	size_t ent_off;
+	size_t total;
+	unsigned char *out;
+	struct proto_map6_chunk hdr;
+	struct proto_obj6_chunk obj;
+	struct proto_store6_hdr sh;
+	struct proto_store6_section sec[2];
+	uint32_t i;
+
+	ent_off = 64u + cells_n;
+	ent_off = (ent_off + 7u) & ~(size_t)7u;
+	total = ent_off + ents_n;
+	out = calloc(1, total);
+	if (out == NULL)
+		return -1;
+	memset(&hdr, 0, sizeof hdr);
+	hdr.magic = PROTO_MAP6_MAGIC;
+	hdr.version = (uint16_t)PROTO_MAP6_VERSION;
+	hdr.generation = 1;
+	hdr.world_gen = seed;
+	hdr.cell_count = RULESET6_SIDE * RULESET6_SIDE;
+	memcpy(out + 64, &hdr, sizeof hdr);
+	for (i = 0; i < RULESET6_SIDE * RULESET6_SIDE; i++) {
+		struct proto_map6_cell cell;
+
+		memset(&cell, 0, sizeof cell);
+		cell.x = (int32_t)(i % RULESET6_SIDE);
+		cell.y = (int32_t)(i / RULESET6_SIDE);
+		cell.terrain_id = g[i];
+		memcpy(out + 64 + sizeof hdr + (size_t)i * sizeof cell, &cell, sizeof cell);
+	}
+	memset(&obj, 0, sizeof obj);
+	obj.magic = PROTO_OBJ6_MAGIC;
+	obj.version = (uint16_t)PROTO_OBJ6_VERSION;
+	obj.generation = 1;
+	memcpy(out + ent_off, &obj, sizeof obj);
+	memset(&sh, 0, sizeof sh);
+	memset(sec, 0, sizeof sec);
+	sh.magic = PROTO_STORE6_MAGIC;
+	sh.version = (uint16_t)PROTO_STORE6_VERSION;
+	sh.section_count = 2;
+	sec[0].type = (uint16_t)PROTO_STORE6_CELLS;
+	sec[0].offset = 64;
+	sec[0].length = cells_n;
+	sec[1].type = (uint16_t)PROTO_STORE6_ENTITIES;
+	sec[1].offset = ent_off;
+	sec[1].length = ents_n;
+	memcpy(out, &sh, sizeof sh);
+	memcpy(out + sizeof sh, sec, sizeof sec);
+	*bytes = out;
+	*nbytes = total;
+	return 0;
+}
+
+static int ruleset6_generate(uint64_t seed, uint32_t leaf_index, const uint8_t *paint,
+			     const uint8_t *north, const uint8_t *east, const uint8_t *south,
+			     const uint8_t *west, unsigned char **bytes, size_t *nbytes)
+{
+	uint8_t coarse[RULESET6_COARSE][RULESET6_COARSE];
+	uint8_t *g;
+	uint32_t i;
+	int rc;
+
+	if (bytes == NULL || nbytes == NULL)
+		return -1;
+	*bytes = NULL;
+	*nbytes = 0;
+	if (paint != NULL) {
+		for (i = 0; i < RULESET6_PAINT; i++) {
+			if (paint[i] != 0 && !gen_terrain(paint[i]))
+				return -1;
+		}
+	}
+	g = calloc(1, (size_t)RULESET6_SIDE * RULESET6_SIDE);
+	if (g == NULL)
+		return -1;
+	if (paint == NULL) {
+		for (i = 0; i < RULESET6_SIDE * RULESET6_SIDE; i++) {
+			uint32_t x = i % RULESET6_SIDE;
+			uint32_t y = i / RULESET6_SIDE;
+			uint64_t h = gen_mix(seed ^ (0x51ED270B17DE7EE5ULL * ((uint64_t)leaf_index + 1u)) ^
+					     ((uint64_t)x << 32) ^ y);
+
+			g[i] = (uint8_t)(h % 5u) + 1u;
+		}
+	} else {
+		uint32_t cy;
+		uint32_t cx;
+
+		for (cy = 0; cy < RULESET6_COARSE; cy++) {
+			for (cx = 0; cx < RULESET6_COARSE; cx++) {
+				uint8_t t = paint[cy * RULESET6_COARSE + cx];
+
+				coarse[cy][cx] = t == 0 ? gen_pick(seed, leaf_index, cx, cy) : t;
+			}
+		}
+		gen_blocks(g, coarse, seed, leaf_index);
+		gen_inset_mountains(g, coarse);
+		if (gen_coast(g) != 0 || gen_majority(g) != 0 || gen_repair_shore(g) != 0) {
+			free(g);
+			return -1;
+		}
+	}
+	if (gen_edge(g, north, 0) != 0 || gen_edge(g, east, 1) != 0 || gen_edge(g, south, 2) != 0 ||
+	    gen_edge(g, west, 3) != 0) {
+		free(g);
+		return -1;
+	}
+	rc = gen_store(g, seed, bytes, nbytes);
+	free(g);
+	return rc;
+}
+
 static const struct sim_ruleset ruleset6_export = {
 	SIM_RULESET_VERSION,
 	"ruleset6",
@@ -5756,7 +6117,8 @@ static const struct sim_ruleset ruleset6_export = {
 	ruleset6_legal,
 	ruleset6_set_persist,
 	ruleset6_save,
-	ruleset6_save_result
+	ruleset6_save_result,
+	ruleset6_generate
 };
 
 #ifdef RULESET6_TEST
