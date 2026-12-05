@@ -1042,8 +1042,8 @@ static void test_shapes(const struct sim_ruleset *rs, void *image)
 	uint64_t target = 1;
 
 	paint(160, 160, 168, 169, PROTO_TERRAIN_PLAINS);
-	expect(ruleset6_test_set_terrain(160, 169, PROTO_TERRAIN_COAST) == 0, "paint desert");
-	expect(scan_has(rs, image, gm, 160, 169, "terrain 2 desert"), "desert word");
+	expect(ruleset6_test_set_terrain(160, 169, PROTO_TERRAIN_COAST) == 0, "paint coast");
+	expect(scan_has(rs, image, gm, 160, 169, "terrain 2 coast"), "coast word");
 
 	expect(ruleset6_test_events_clear() == 0, "clear create 0");
 	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 160, 160, 0);
@@ -1490,7 +1490,12 @@ static void test_generate(const struct sim_ruleset *rs)
 	paint[0] = PROTO_TERRAIN_WATER;
 	expect(rs->generate(3, 0, paint, NULL, NULL, NULL, NULL, &a, &an) == 0, "shore");
 	expect(gen_cell(a, 10, 10)->terrain_id == PROTO_TERRAIN_WATER, "water block");
-	expect(gen_cell(a, 20, 10)->terrain_id == PROTO_TERRAIN_COAST, "desert band");
+	expect(gen_cell(a, 19, 10)->terrain_id == PROTO_TERRAIN_COAST, "coast band");
+	expect(gen_cell(a, 18, 10)->terrain_id == PROTO_TERRAIN_COAST, "coast inner");
+	expect(gen_cell(a, 17, 10)->terrain_id == PROTO_TERRAIN_WATER, "water inside band");
+	expect(gen_cell(a, 20, 10)->terrain_id == PROTO_TERRAIN_PLAINS ||
+		       gen_cell(a, 20, 10)->terrain_id == PROTO_TERRAIN_FOREST,
+	       "land outside water");
 	for (i = 0; i < 200u * 200u; i++) {
 		const struct proto_map6_cell *cell = gen_cell(a, i % 200u, i / 200u);
 		uint32_t x = i % 200u;
@@ -1504,6 +1509,20 @@ static void test_generate(const struct sim_ruleset *rs)
 		    (y + 1u < 200u && gen_cell(a, x, y + 1u)->terrain_id == PROTO_TERRAIN_WATER))
 			expect(0, "mountain touches water");
 	}
+	free(a);
+	a = NULL;
+	memset(paint, PROTO_TERRAIN_PLAINS, sizeof paint);
+	paint[0] = PROTO_TERRAIN_WATER;
+	paint[1 * 10 + 1] = PROTO_TERRAIN_WATER;
+	expect(rs->generate(3, 0, paint, NULL, NULL, NULL, NULL, &a, &an) == 0, "diagonal water");
+	expect(gen_cell(a, 19, 19)->terrain_id == PROTO_TERRAIN_COAST, "corner coast");
+	expect(gen_cell(a, 20, 20)->terrain_id == PROTO_TERRAIN_COAST, "other corner coast");
+	expect(gen_cell(a, 20, 19)->terrain_id == PROTO_TERRAIN_PLAINS ||
+		       gen_cell(a, 20, 19)->terrain_id == PROTO_TERRAIN_FOREST,
+	       "land between corners");
+	expect(gen_cell(a, 19, 20)->terrain_id == PROTO_TERRAIN_PLAINS ||
+		       gen_cell(a, 19, 20)->terrain_id == PROTO_TERRAIN_FOREST,
+	       "other land between corners");
 	free(a);
 	a = NULL;
 	memset(paint, PROTO_TERRAIN_PLAINS, sizeof paint);
