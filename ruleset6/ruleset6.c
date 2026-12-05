@@ -3613,7 +3613,7 @@ static const char *terrain_word(uint32_t id)
 	if (id == PROTO_TERRAIN_WATER)
 		return "water";
 	if (id == PROTO_TERRAIN_COAST)
-		return "desert";
+		return "coast";
 	if (id == PROTO_TERRAIN_PLAINS)
 		return "plains";
 	if (id == PROTO_TERRAIN_FOREST)
@@ -5847,7 +5847,10 @@ static void gen_inset_mountains(uint8_t *g,
 	}
 }
 
-static int gen_water_dist(const uint8_t *src, int x, int y, int maxd)
+/* Distance to a cell that is not water. 0 when none lies within maxd.
+ * Off the map is not land.
+ */
+static int gen_shore_dist(const uint8_t *src, int x, int y, int maxd)
 {
 	int best = 0;
 	int dy;
@@ -5865,7 +5868,7 @@ static int gen_water_dist(const uint8_t *src, int x, int y, int maxd)
 				continue;
 			if (nx < 0 || ny < 0 || nx >= RULESET6_SIDE || ny >= RULESET6_SIDE)
 				continue;
-			if (src[(uint32_t)ny * RULESET6_SIDE + (uint32_t)nx] != PROTO_TERRAIN_WATER)
+			if (src[(uint32_t)ny * RULESET6_SIDE + (uint32_t)nx] == PROTO_TERRAIN_WATER)
 				continue;
 			if (best == 0 || man < best)
 				best = man;
@@ -5874,6 +5877,9 @@ static int gen_water_dist(const uint8_t *src, int x, int y, int maxd)
 	return best;
 }
 
+/* The band sits inside the water. Movement is cardinal, so the corner
+ * where two water blocks meet has to be coast or the step cannot pass.
+ */
 static int gen_coast(uint8_t *g)
 {
 	uint8_t *src = malloc((size_t)RULESET6_SIDE * RULESET6_SIDE);
@@ -5886,19 +5892,10 @@ static int gen_coast(uint8_t *g)
 		uint32_t x;
 
 		for (x = 0; x < RULESET6_SIDE; x++) {
-			uint8_t t = src[y * RULESET6_SIDE + x];
-			int dist;
-
-			if (t == PROTO_TERRAIN_WATER)
+			if (src[y * RULESET6_SIDE + x] != PROTO_TERRAIN_WATER)
 				continue;
-			dist = gen_water_dist(src, (int)x, (int)y, 2);
-			if (dist == 0)
+			if (gen_shore_dist(src, (int)x, (int)y, 2) == 0)
 				continue;
-			if (t == PROTO_TERRAIN_MOUNTAIN) {
-				if (dist == 1)
-					g[y * RULESET6_SIDE + x] = PROTO_TERRAIN_PLAINS;
-				continue;
-			}
 			g[y * RULESET6_SIDE + x] = PROTO_TERRAIN_COAST;
 		}
 	}
@@ -5931,6 +5928,9 @@ static int gen_majority(uint8_t *g)
 	return 0;
 }
 
+/* Majority can put water back against land. The water cell becomes
+ * coast. A mountain left against water becomes plains.
+ */
 static int gen_repair_shore(uint8_t *g)
 {
 	uint8_t *src = malloc((size_t)RULESET6_SIDE * RULESET6_SIDE);
@@ -5944,24 +5944,30 @@ static int gen_repair_shore(uint8_t *g)
 
 		for (x = 0; x < RULESET6_SIDE; x++) {
 			uint8_t t = src[y * RULESET6_SIDE + x];
+			uint8_t nb[4];
 			int water = 0;
+			int land = 0;
+			int i;
+			int n = 0;
 
-			if (t == PROTO_TERRAIN_WATER)
-				continue;
-			if (y > 0 && src[(y - 1u) * RULESET6_SIDE + x] == PROTO_TERRAIN_WATER)
-				water = 1;
-			if (y + 1u < RULESET6_SIDE &&
-			    src[(y + 1u) * RULESET6_SIDE + x] == PROTO_TERRAIN_WATER)
-				water = 1;
-			if (x > 0 && src[y * RULESET6_SIDE + (x - 1u)] == PROTO_TERRAIN_WATER)
-				water = 1;
-			if (x + 1u < RULESET6_SIDE &&
-			    src[y * RULESET6_SIDE + (x + 1u)] == PROTO_TERRAIN_WATER)
-				water = 1;
-			if (!water)
-				continue;
-			g[y * RULESET6_SIDE + x] =
-				t == PROTO_TERRAIN_MOUNTAIN ? PROTO_TERRAIN_PLAINS : PROTO_TERRAIN_COAST;
+			if (y > 0)
+				nb[n++] = src[(y - 1u) * RULESET6_SIDE + x];
+			if (y + 1u < RULESET6_SIDE)
+				nb[n++] = src[(y + 1u) * RULESET6_SIDE + x];
+			if (x > 0)
+				nb[n++] = src[y * RULESET6_SIDE + (x - 1u)];
+			if (x + 1u < RULESET6_SIDE)
+				nb[n++] = src[y * RULESET6_SIDE + (x + 1u)];
+			for (i = 0; i < n; i++) {
+				if (nb[i] == PROTO_TERRAIN_WATER)
+					water = 1;
+				else if (nb[i] != PROTO_TERRAIN_COAST)
+					land = 1;
+			}
+			if (t == PROTO_TERRAIN_WATER && land)
+				g[y * RULESET6_SIDE + x] = PROTO_TERRAIN_COAST;
+			else if (t == PROTO_TERRAIN_MOUNTAIN && water)
+				g[y * RULESET6_SIDE + x] = PROTO_TERRAIN_PLAINS;
 		}
 	}
 	free(src);
