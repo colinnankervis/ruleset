@@ -6055,6 +6055,15 @@ void ruleset6_set_trace(int on)
 	trace_config = on ? 1 : 0;
 }
 
+void ruleset6_note_crossed(void *state, const struct proto_action *slot)
+{
+	ruleset6_use(state);
+	if (rs6 == NULL || slot == NULL)
+		return;
+	push_result(rs6, slot, (uint16_t)PROTO_RESULT_OK, 0);
+	note_command(rs6, slot, (uint16_t)PROTO_RESULT_OK);
+}
+
 void ruleset6_clock(uint64_t *tick, uint64_t *gen, uint64_t *world)
 {
 	if (tick == NULL || gen == NULL)
