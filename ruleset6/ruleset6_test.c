@@ -1439,6 +1439,130 @@ static const struct proto_map6_cell *gen_cell(const unsigned char *store, uint32
 	return &cells[y * 200u + x];
 }
 
+/* Majority terrain of one 20 by 20 block. A tie keeps the lower id.
+ */
+static char block_letter(const unsigned char *store, unsigned cx, unsigned cy)
+{
+	unsigned count[6] = { 0 };
+	unsigned by;
+	unsigned bx;
+	unsigned best = 0;
+	unsigned t;
+
+	for (by = 0; by < 20u; by++) {
+		for (bx = 0; bx < 20u; bx++) {
+			uint32_t id = gen_cell(store, cx * 20u + bx, cy * 20u + by)->terrain_id;
+
+			if (id < 6u)
+				count[id]++;
+		}
+	}
+	for (t = 1; t < 6u; t++) {
+		if (count[t] > count[best])
+			best = t;
+	}
+	if (best == PROTO_TERRAIN_WATER)
+		return 'W';
+	if (best == PROTO_TERRAIN_COAST)
+		return 'C';
+	if (best == PROTO_TERRAIN_PLAINS)
+		return 'P';
+	if (best == PROTO_TERRAIN_FOREST)
+		return 'F';
+	if (best == PROTO_TERRAIN_MOUNTAIN)
+		return 'M';
+	return '?';
+}
+
+/* Seed 1, no paint. Terrain is then coast so the loaded-map checks
+ * and the open-grid walks still apply.
+ */
+static int write_fixture(const struct sim_ruleset *rs, const char *path)
+{
+	unsigned char *buf = NULL;
+	size_t n = 0;
+	struct proto_map6_cell *cells;
+	uint32_t i;
+	FILE *fp;
+
+	if (rs->generate(1, 0, NULL, NULL, NULL, NULL, NULL, &buf, &n) != 0 || buf == NULL)
+		return -1;
+	cells = (struct proto_map6_cell *)(buf + 64 + sizeof(struct proto_map6_chunk));
+	for (i = 0; i < 200u * 200u; i++)
+		cells[i].terrain_id = (uint32_t)PROTO_TERRAIN_COAST;
+	fp = fopen(path, "wb");
+	if (fp == NULL) {
+		free(buf);
+		return -1;
+	}
+	if (fwrite(buf, 1, n, fp) != n) {
+		fclose(fp);
+		free(buf);
+		return -1;
+	}
+	fclose(fp);
+	free(buf);
+	return 0;
+}
+
+static void test_cross(const struct sim_ruleset *rs)
+{
+	unsigned char *a = NULL;
+	unsigned char *b = NULL;
+	size_t an = 0;
+	size_t bn = 0;
+	void *ia = NULL;
+	void *ib = NULL;
+	uint64_t na = 0;
+	uint64_t nb = 0;
+	uint64_t id = 0;
+	struct ruleset6_body body;
+	int32_t x = -1;
+	int32_t y = -1;
+	uint32_t kind = 0;
+	uint64_t actor = 0;
+	uint32_t caste = 0;
+	uint32_t inv_n = 0;
+	int32_t qty = 0;
+	int minded = 0;
+
+	expect(rs->generate(1, 0, NULL, NULL, NULL, NULL, NULL, &a, &an) == 0 && a != NULL,
+	       "cross gen a");
+	expect(rs->generate(2, 1, NULL, NULL, NULL, NULL, NULL, &b, &bn) == 0 && b != NULL,
+	       "cross gen b");
+	if (a == NULL || b == NULL) {
+		free(a);
+		free(b);
+		return;
+	}
+	expect(an != bn || memcmp(a, b, an) != 0, "cross buffers differ");
+	expect(ruleset6_load_mem(a, an, &ia, &na) == 0 && ia != NULL, "load mem a");
+	expect(ruleset6_load_mem(b, bn, &ib, &nb) == 0 && ib != NULL && ib != ia, "load mem b");
+	if (ia == NULL || ib == NULL) {
+		free(a);
+		free(b);
+		return;
+	}
+	ruleset6_use(ia);
+	expect(ruleset6_test_unit(10, 10, 9, &id) == 0 && id != 0, "plant on a");
+	memset(&body, 0, sizeof body);
+	expect(ruleset6_detach(ia, id, &body) == 0 && body.object_id == id, "detach from a");
+	expect(ruleset6_test_body(id, &kind, &actor, &caste, &inv_n, &qty, &minded) != 0,
+	       "gone from a");
+	ruleset6_use(ib);
+	expect(ruleset6_test_set_terrain(20, 21, PROTO_TERRAIN_PLAINS) == 0, "dest plains");
+	expect(ruleset6_attach(ib, &body, 20, 21) == 0, "attach on b");
+	expect(ruleset6_test_at(id, &x, &y) == 0 && x == 20 && y == 21, "present on b");
+	expect(ruleset6_test_body(id, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       kind == RULESET6_KIND_UNIT && caste == 9 && minded == 1 &&
+		       actor == PROTO_UNIT_ACTOR_BASE + id,
+	       "body kept");
+	ruleset6_use(ia);
+	expect(ruleset6_test_at(id, &x, &y) != 0, "still gone from a");
+	free(a);
+	free(b);
+}
+
 static void test_generate(const struct sim_ruleset *rs)
 {
 	unsigned char *a = NULL;
@@ -1448,8 +1572,18 @@ static void test_generate(const struct sim_ruleset *rs)
 	size_t bn = 0;
 	size_t cn = 0;
 	uint8_t paint[100];
-	uint8_t north[200];
-	uint8_t bad_edge[200];
+	uint8_t north[10];
+	uint8_t bad_edge[10];
+	static const char seed1[] = "FPFFWPFWWF"
+				    "PFPPFFPPWF"
+				    "FWWPWFPPPW"
+				    "PWFWFPPPWP"
+				    "PWWWWPFWFF"
+				    "WFFPFWWWPP"
+				    "PFPFWWPWFP"
+				    "FPFPFWFWPF"
+				    "WFFFPWWFFP"
+				    "PWFWFWPPWF";
 	void *image = NULL;
 	uint64_t nbytes = 0;
 	uint32_t i;
@@ -1458,6 +1592,9 @@ static void test_generate(const struct sim_ruleset *rs)
 
 	expect(rs->generate != NULL, "generate hook");
 	expect(rs->generate(9, 0, NULL, NULL, NULL, NULL, NULL, &a, &an) == 0 && a != NULL, "noise");
+	memset(north, PROTO_TERRAIN_PLAINS, sizeof north);
+	expect(rs->generate(9, 0, NULL, north, NULL, NULL, NULL, &b, &bn) != 0 && b == NULL,
+	       "noise border");
 	expect(rs->generate(9, 0, NULL, NULL, NULL, NULL, NULL, &b, &bn) == 0, "noise again");
 	expect(an == bn && memcmp(a, b, an) == 0, "noise stable");
 	memset(paint, 0, sizeof paint);
@@ -1525,15 +1662,45 @@ static void test_generate(const struct sim_ruleset *rs)
 	       "other land between corners");
 	free(a);
 	a = NULL;
+	memset(paint, PROTO_TERRAIN_WATER, sizeof paint);
+	memset(north, PROTO_TERRAIN_PLAINS, sizeof north);
+	expect(rs->generate(3, 0, paint, north, NULL, NULL, NULL, &a, &an) == 0, "north land");
+	expect(gen_cell(a, 10, 199)->terrain_id == PROTO_TERRAIN_COAST, "outside coast");
+	expect(gen_cell(a, 10, 198)->terrain_id == PROTO_TERRAIN_COAST, "outside coast inner");
+	expect(gen_cell(a, 10, 197)->terrain_id == PROTO_TERRAIN_WATER, "inside the band");
+	expect(gen_cell(a, 10, 199)->terrain_id != PROTO_TERRAIN_PLAINS, "border not written");
+	free(a);
+	a = NULL;
+	memset(north, PROTO_TERRAIN_WATER, sizeof north);
+	expect(rs->generate(3, 0, paint, north, NULL, NULL, NULL, &a, &an) == 0, "north water");
+	expect(gen_cell(a, 10, 199)->terrain_id == PROTO_TERRAIN_WATER, "water meets water");
+	free(a);
+	a = NULL;
 	memset(paint, PROTO_TERRAIN_PLAINS, sizeof paint);
-	memset(north, PROTO_TERRAIN_FOREST, sizeof north);
-	expect(rs->generate(3, 0, paint, north, NULL, NULL, NULL, &a, &an) == 0, "north edge");
-	expect(gen_cell(a, 0, 0)->terrain_id == PROTO_TERRAIN_FOREST, "north west");
-	expect(gen_cell(a, 199, 0)->terrain_id == PROTO_TERRAIN_FOREST, "north east");
 	memset(bad_edge, PROTO_TERRAIN_PLAINS, sizeof bad_edge);
 	bad_edge[3] = 0;
 	expect(rs->generate(3, 0, paint, bad_edge, NULL, NULL, NULL, &b, &bn) != 0 && b == NULL,
 	       "bad edge");
+	bad_edge[3] = 9;
+	expect(rs->generate(3, 0, paint, bad_edge, NULL, NULL, NULL, &b, &bn) != 0 && b == NULL,
+	       "bad edge byte");
+	expect(rs->generate(3, 0, paint, NULL, NULL, NULL, NULL, &a, &an) == 0, "file leaf");
+	memset(paint, 0, sizeof paint);
+	expect(rs->generate(1, 0, paint, NULL, NULL, NULL, NULL, &c, &cn) == 0 && c != NULL,
+	       "seed 1");
+	if (c != NULL) {
+		unsigned cy;
+		unsigned cx;
+
+		for (cy = 0; cy < 10u; cy++) {
+			for (cx = 0; cx < 10u; cx++) {
+				if (block_letter(c, cx, cy) != seed1[cy * 10u + cx])
+					expect(0, "seed 1 block");
+			}
+		}
+		free(c);
+		c = NULL;
+	}
 	fp = fopen(path, "wb");
 	expect(fp != NULL, "gen file");
 	if (fp != NULL) {
@@ -1553,7 +1720,7 @@ static void test_generate(const struct sim_ruleset *rs)
 
 int main(void)
 {
-	const char *path = "/home/gamed/testgame7/sim/testgame7_200x200.str";
+	const char *path = "/tmp/ruleset6-fixture.str";
 	const struct sim_ruleset *rs = sim_ruleset6_export();
 	const struct proto_map6_chunk *chunk;
 	const struct proto_map6_cell *mapcells;
@@ -1568,8 +1735,13 @@ int main(void)
 	struct proto_map6_chunk hdr;
 	struct proto_map6_cell cell;
 
-	if (rs == NULL || rs->load == NULL || rs->apply == NULL || rs->save == NULL) {
+	if (rs == NULL || rs->load == NULL || rs->apply == NULL || rs->save == NULL ||
+	    rs->generate == NULL) {
 		fprintf(stderr, "fail: export\n");
+		return 1;
+	}
+	if (write_fixture(rs, path) != 0) {
+		fprintf(stderr, "fail: fixture\n");
 		return 1;
 	}
 	if (rs->load(path, &image, &nbytes) != 0 || image == NULL) {
@@ -1633,6 +1805,7 @@ int main(void)
 	free(saved);
 	free(image);
 	test_generate(rs);
+	test_cross(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d failed\n", fails);
 		return 1;
