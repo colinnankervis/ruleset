@@ -1,5 +1,5 @@
-/* ruleset6. One STR6 world. Entities live in the sparse set
- * in ecs.h. load, apply, and legal_actions are adapters.
+/* ruleset6. One ECS world per loaded STR6. Entities live in the
+ * sparse set in ecs.h. load, apply, and legal_actions are adapters.
  *
  * The map path is one STR6 file. Its cells section is MAP6
  * version 1 and its entity section is OBJ6 version 1.
@@ -24,21 +24,161 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define RULESET6_SIDE 200
 #define RULESET6_ITEM_BASE 1000ull
+#define CONTACT_CAP 128u
+#define RULESET6_WORLD_CAP 64u
 
-static struct ecs_world *rs6;
-static struct proto_map6_affords afford_map;
-static int afford_dirty;
+struct contact_pair {
+	uint32_t caste;
+	uint32_t kind;
+};
+
+/* Last published live prefixes. The first project of a world is a
+ * full snapshot. A later project diffs this shadow. */
+struct publish_shadow {
+	int have;
+	uint64_t world_version;
+	uint32_t cell_count;
+	uint32_t object_count;
+	struct proto_map6_cell cells[PROTO_MAP6_CELL_CAP];
+	struct proto_map_object objects[PROTO_MAP6_OBJECT_CAP];
+	uint16_t name_len[PROTO_MAP6_OBJECT_CAP];
+	char name[PROTO_MAP6_OBJECT_CAP][PROTO_MAP6_NAME_MAX];
+	struct proto_map6_affords affords;
+	struct proto_map6_cargos cargos;
+};
+
+struct ruleset6_rt {
+	struct proto_map6_affords afford_map;
+	int afford_dirty;
+	int store_dirty;
+	int tick_blocked;
+	int tick_latched;
+	uint64_t tick_world;
+	struct publish_shadow shadow;
+	int publish_force_full;
+	uint8_t delta_ops[PROTO_DELTA_MAX];
+	struct contact_pair contact_seen[CONTACT_CAP];
+	uint32_t contact_n;
+	struct proto_enter enter_annex;
+	int enter_annex_set;
+	struct proto_scan_text scan_note;
+};
+
+static __thread struct ecs_world *tls_rs6;
+static __thread struct ruleset6_rt *tls_rt;
+
+static void rt_mark_store(struct ruleset6_rt *rt)
+{
+	__atomic_store_n(&rt->store_dirty, 1, __ATOMIC_RELAXED);
+}
+
+#define rs6 tls_rs6
+#define afford_map tls_rt->afford_map
+#define afford_dirty tls_rt->afford_dirty
+#define store_dirty tls_rt->store_dirty
+#define tick_blocked tls_rt->tick_blocked
+#define tick_latched tls_rt->tick_latched
+#define tick_world tls_rt->tick_world
+#define shadow tls_rt->shadow
+#define publish_force_full tls_rt->publish_force_full
+#define delta_ops tls_rt->delta_ops
+#define contact_seen tls_rt->contact_seen
+#define contact_n tls_rt->contact_n
+#define enter_annex tls_rt->enter_annex
+#define enter_annex_set tls_rt->enter_annex_set
+#define scan_note tls_rt->scan_note
+
 static int persist_on;
-static int store_dirty;
 static int pause_mode; /* 0 off, 1 any player, 2 game master */
 static int trace_config;
 static ruleset6_log_fn log_fn;
+
+struct ruleset6_link {
+	void *image;
+	struct ecs_world *world;
+};
+
+static struct ruleset6_link world_tab[RULESET6_WORLD_CAP];
+static uint32_t world_n;
+static pthread_mutex_t world_mu = PTHREAD_MUTEX_INITIALIZER;
+/* World whose save buffer is still in the flush thread. That thread
+ * has no binding. save_result puts the dirty flag back there.
+ */
+static struct ruleset6_rt *saved_rt;
+
+static void ruleset6_bind(struct ecs_world *w)
+{
+	tls_rs6 = w;
+	tls_rt = w != NULL ? (struct ruleset6_rt *)w->rt : NULL;
+}
+
+static struct ecs_world *world_lookup(void *image)
+{
+	struct ecs_world *found = NULL;
+	uint32_t i;
+
+	if (image == NULL)
+		return NULL;
+	pthread_mutex_lock(&world_mu);
+	for (i = 0; i < world_n; i++) {
+		if (world_tab[i].image == image)
+			found = world_tab[i].world;
+	}
+	pthread_mutex_unlock(&world_mu);
+	return found;
+}
+
+static int world_remember(void *image, struct ecs_world *w)
+{
+	int rc = -1;
+
+	if (image == NULL || w == NULL)
+		return -1;
+	pthread_mutex_lock(&world_mu);
+	if (world_n < RULESET6_WORLD_CAP) {
+		world_tab[world_n].image = image;
+		world_tab[world_n].world = w;
+		world_n++;
+		rc = 0;
+	}
+	pthread_mutex_unlock(&world_mu);
+	return rc;
+}
+
+static void free_world(struct ecs_world *w)
+{
+	void *rt;
+
+	if (w == NULL)
+		return;
+	rt = w->rt;
+	if (tls_rs6 == w) {
+		tls_rs6 = NULL;
+		tls_rt = NULL;
+	}
+	free(rt);
+	free(w);
+}
+
+void ruleset6_use(void *state)
+{
+	struct ecs_world *w = world_lookup(state);
+
+	if (w == NULL || w->rt == NULL) {
+		tls_rs6 = NULL;
+		tls_rt = NULL;
+		return;
+	}
+	tls_rs6 = w;
+	tls_rt = (struct ruleset6_rt *)w->rt;
+}
 
 static void note_destroyed(struct ecs_world *w, uint64_t actor, uint64_t entity, uint64_t other,
 			   const char *why);
@@ -48,16 +188,12 @@ static uint32_t player_slot(const struct ecs_world *w, uint64_t actor);
 static int unit_body(const struct ecs_world *w, uint32_t slot);
 static uint32_t actor_body(const struct ecs_world *w, uint64_t actor);
 static int paused;
-static int tick_blocked;
-static int tick_latched;
-static uint64_t tick_world;
 static uint32_t afford_actor_limit = PROTO_MAP6_AFFORD_ACTORS;
-static struct proto_enter enter_annex;
-static int enter_annex_set;
-static struct proto_scan_text scan_note;
 
 void ruleset6_note_enter(const struct proto_enter *enter)
 {
+	if (tls_rt == NULL)
+		return;
 	memset(&enter_annex, 0, sizeof enter_annex);
 	enter_annex_set = 0;
 	if (enter == NULL)
@@ -68,7 +204,7 @@ void ruleset6_note_enter(const struct proto_enter *enter)
 
 void ruleset6_take_scan(struct proto_scan_text *out)
 {
-	if (out == NULL)
+	if (out == NULL || tls_rt == NULL)
 		return;
 	*out = scan_note;
 	memset(&scan_note, 0, sizeof scan_note);
@@ -1290,25 +1426,6 @@ static struct proto_map6_tail *tail_of(struct proto_map6_chunk *chunk)
 
 	return (struct proto_map6_tail *)(base + off);
 }
-
-/* Last published live prefixes. The first project of a world is a
- * full snapshot. A later project diffs this shadow. */
-struct publish_shadow {
-	int have;
-	uint64_t world_version;
-	uint32_t cell_count;
-	uint32_t object_count;
-	struct proto_map6_cell cells[PROTO_MAP6_CELL_CAP];
-	struct proto_map_object objects[PROTO_MAP6_OBJECT_CAP];
-	uint16_t name_len[PROTO_MAP6_OBJECT_CAP];
-	char name[PROTO_MAP6_OBJECT_CAP][PROTO_MAP6_NAME_MAX];
-	struct proto_map6_affords affords;
-	struct proto_map6_cargos cargos;
-};
-
-static struct publish_shadow shadow;
-static int publish_force_full;
-static uint8_t delta_ops[PROTO_DELTA_MAX];
 
 static struct proto_map6_publish *publish_block(struct proto_map6_chunk *chunk)
 {
@@ -2643,16 +2760,6 @@ static void note_rebuilt(uint64_t tick, uint64_t generation, uint64_t world_vers
  * itself. Lost on process start. A full table stops new pairs
  * rather than repeating.
  */
-#define CONTACT_CAP 128u
-
-struct contact_pair {
-	uint32_t caste;
-	uint32_t kind;
-};
-
-static struct contact_pair contact_seen[CONTACT_CAP];
-static uint32_t contact_n;
-
 static void contact_clear(void)
 {
 	contact_n = 0;
@@ -4950,6 +5057,7 @@ void ruleset6_drop_duplicate(void *state, const struct proto_action *slot)
 {
 	struct proto_map6_chunk *chunk = state;
 
+	ruleset6_use(state);
 	if (rs6 == NULL || chunk == NULL || slot == NULL)
 		return;
 	finish_action(rs6, chunk, slot, (uint16_t)PROTO_RESULT_REJECTED, 0);
@@ -4963,6 +5071,7 @@ void ruleset6_apply_capability(void *state, const struct proto_action *slot,
 	struct proto_action act;
 	uint32_t who;
 
+	ruleset6_use(state);
 	if (rs6 == NULL || chunk == NULL || slot == NULL)
 		return;
 	if (!tick_latched) {
@@ -5051,6 +5160,7 @@ static void ruleset6_apply(void *state, const struct proto_action *slot)
 {
 	struct proto_map6_chunk *chunk = state;
 
+	ruleset6_use(state);
 	if (rs6 == NULL || chunk == NULL || slot == NULL)
 		return;
 	if (tick_close(slot)) {
@@ -5357,17 +5467,23 @@ static void ruleset6_set_persist(int mode)
 	if (next > 2)
 		next = 0;
 	pause_mode = next;
-	if (pause_mode == 0) {
+	if (pause_mode == 0)
 		paused = 0;
-		tick_blocked = 0;
-		tick_latched = 0;
-	}
 }
 
 static void ruleset6_save_result(int ok)
 {
-	if (!ok)
+	struct ruleset6_rt *rt;
+
+	if (ok)
+		return;
+	if (tls_rt != NULL) {
 		store_touch();
+		return;
+	}
+	rt = __atomic_load_n(&saved_rt, __ATOMIC_RELAXED);
+	if (rt != NULL)
+		rt_mark_store(rt);
 }
 
 /* MAP6 cells currently in memory. The caller frees *bytes. */
@@ -5511,7 +5627,7 @@ static int ruleset6_save(void *state, unsigned char **bytes, size_t *nbytes)
 {
 	int store;
 
-	(void)state;
+	ruleset6_use(state);
 	if (bytes == NULL || nbytes == NULL)
 		return -1;
 	*bytes = NULL;
@@ -5521,6 +5637,7 @@ static int ruleset6_save(void *state, unsigned char **bytes, size_t *nbytes)
 	store = __atomic_exchange_n(&store_dirty, 0, __ATOMIC_RELAXED);
 	if (!store)
 		return 0;
+	__atomic_store_n(&saved_rt, tls_rt, __ATOMIC_RELAXED);
 	if (emit_store(bytes, nbytes) != 0) {
 		store_touch();
 		return -1;
@@ -5534,13 +5651,10 @@ static int publish_loaded(struct ecs_world *w, void **state, uint64_t *nbytes)
 
 	image = calloc(1, proto_map6_image_bytes(w->cell_count));
 	if (image == NULL) {
-		free(w);
+		free_world(w);
 		return -1;
 	}
-	if (rs6 != NULL)
-		free(rs6);
-	rs6 = w;
-	paused = 0;
+	ruleset6_bind(w);
 	tick_blocked = 0;
 	tick_latched = 0;
 	contact_clear();
@@ -5549,6 +5663,11 @@ static int publish_loaded(struct ecs_world *w, void **state, uint64_t *nbytes)
 	afford_rebuild(w);
 	project(w, (struct proto_map6_chunk *)image);
 	write_publish(w, (struct proto_map6_chunk *)image);
+	if (world_remember(image, w) != 0) {
+		free(image);
+		free_world(w);
+		return -1;
+	}
 	*state = image;
 	*nbytes = proto_map6_image_bytes(w->cell_count);
 	return 0;
@@ -5559,6 +5678,7 @@ static int build_world(const char *path, const unsigned char *map_bytes, size_t 
 {
 	struct proto_map6_chunk hdr;
 	struct ecs_world *w;
+	struct ruleset6_rt *rt;
 	int bad_map;
 
 	const struct proto_map6_cell *src;
@@ -5570,14 +5690,22 @@ static int build_world(const char *path, const unsigned char *map_bytes, size_t 
 	if (bad_map != 0 ||
 	    !grid_rect((const struct proto_map6_cell *)(map_bytes + sizeof hdr),
 		       hdr.cell_count, &width, &height)) {
-		fprintf(stderr, "simulation: map %s: %s\n", path,
-			bad_map != 0 ? "bad image" : "bad grid");
+		if (path != NULL)
+			fprintf(stderr, "simulation: map %s: %s\n", path,
+				bad_map != 0 ? "bad image" : "bad grid");
 		return -1;
 	}
 	w = calloc(1, sizeof *w);
 	if (w == NULL)
 		return -1;
+	rt = calloc(1, sizeof *rt);
+	if (rt == NULL) {
+		free(w);
+		return -1;
+	}
 	ecs_init(w);
+	w->rt = rt;
+	ruleset6_bind(w);
 	w->generation = hdr.generation;
 	w->world_gen = hdr.world_gen;
 	w->width = width;
@@ -5590,8 +5718,9 @@ static int build_world(const char *path, const unsigned char *map_bytes, size_t 
 		w->cells[slot] = src[ci];
 	}
 	if (parse_obj6(w, obj_bytes, obj_n) != 0) {
-		fprintf(stderr, "simulation: map %s: bad image\n", path);
-		free(w);
+		if (path != NULL)
+			fprintf(stderr, "simulation: map %s: bad image\n", path);
+		free_world(w);
 		return -1;
 	}
 	__atomic_store_n(&store_dirty, 0, __ATOMIC_RELAXED);
@@ -5705,7 +5834,215 @@ static int ruleset6_load(const char *path, void **state, uint64_t *nbytes)
 		return -1;
 	}
 	free(file);
-	return publish_loaded(w, state, nbytes);
+	if (publish_loaded(w, state, nbytes) != 0)
+		return -1;
+	ruleset6_use(*state);
+	return 0;
+}
+
+int ruleset6_load_mem(const unsigned char *bytes, size_t nbytes, void **state,
+		      uint64_t *image_bytes)
+{
+	const unsigned char *cells;
+	const unsigned char *ents;
+	struct ecs_world *w = NULL;
+	size_t cells_n = 0;
+	size_t ents_n = 0;
+
+	if (bytes == NULL || state == NULL || image_bytes == NULL)
+		return -1;
+	*state = NULL;
+	*image_bytes = 0;
+	if (split_store(bytes, nbytes, &cells, &cells_n, &ents, &ents_n) != 0)
+		return -1;
+	if (build_world(NULL, cells, cells_n, ents, ents_n, &w) != 0)
+		return -1;
+	if (publish_loaded(w, state, image_bytes) != 0)
+		return -1;
+	ruleset6_use(*state);
+	return 0;
+}
+
+static void copy_text(char *dst, uint16_t *out_len, const char *src, uint16_t len)
+{
+	if (len > 32)
+		len = 32;
+	*out_len = len;
+	if (len != 0 && src != NULL)
+		memcpy(dst, src, len);
+}
+
+static void note_spawn_id(struct ecs_world *w, uint64_t id)
+{
+	if (id >= w->next_id && id < PROTO_PLAYER_OBJECT_BASE)
+		w->next_id = id + 1u;
+}
+
+static void destroy_spawned(struct ecs_world *w, uint32_t body, const uint32_t *items,
+			    uint32_t nitem)
+{
+	uint32_t i;
+
+	for (i = 0; i < nitem; i++) {
+		if (items[i] != ECS_NONE)
+			ecs_destroy(w, items[i]);
+	}
+	if (body != ECS_NONE)
+		ecs_destroy(w, body);
+}
+
+int ruleset6_detach(void *state, uint64_t object_id, struct ruleset6_body *out)
+{
+	struct ecs_world *w;
+	uint32_t slot;
+	uint32_t n;
+	uint32_t i;
+	uint64_t held[8];
+
+	ruleset6_use(state);
+	if (rs6 == NULL || out == NULL || object_id == 0)
+		return -1;
+	w = rs6;
+	slot = ecs_find(w, object_id);
+	if (slot == ECS_NONE || (w->mask[slot] & ECS_POS) == 0)
+		return -1;
+	memset(out, 0, sizeof *out);
+	out->object_id = object_id;
+	if (w->mask[slot] & ECS_KIND)
+		out->kind = w->kind[slot];
+	if (w->mask[slot] & ECS_NAME)
+		copy_text(out->name, &out->name_len, w->name[slot], w->name_len[slot]);
+	if (w->mask[slot] & ECS_PLAYER)
+		out->account = w->account[slot];
+	out->actor_id = w->ident_actor[slot];
+	out->caste_id = w->caste_id[slot];
+	out->gm = w->gm[slot];
+	out->health = w->health[slot];
+	out->thirst = w->thirst[slot];
+	out->hunger = w->hunger[slot];
+	out->ident_kind = w->ident_kind[slot];
+	out->ident_singleton = w->ident_singleton[slot];
+	if ((w->mask[slot] & ECS_IDENTITY) != 0 && w->caste_len[slot] != 0)
+		copy_text(out->caste, &out->caste_len, w->caste[slot], w->caste_len[slot]);
+	n = w->inv_n[slot];
+	if (n > 8)
+		n = 8;
+	for (i = 0; i < n; i++)
+		held[i] = w->inv[slot][i];
+	for (i = 0; i < n; i++) {
+		uint32_t islot;
+		struct ruleset6_item *it;
+
+		if (held[i] == 0 || held[i] == object_id)
+			continue;
+		islot = ecs_find(w, held[i]);
+		if (islot == ECS_NONE || islot == slot || out->inv_n >= 8)
+			continue;
+		it = &out->inv[out->inv_n];
+		it->object_id = held[i];
+		if (w->mask[islot] & ECS_KIND)
+			it->kind = w->kind[islot];
+		if (w->mask[islot] & ECS_NAME)
+			copy_text(it->name, &it->name_len, w->name[islot], w->name_len[islot]);
+		if (w->mask[islot] & ECS_QTY)
+			it->qty = w->qty[islot];
+		if (w->mask[islot] & ECS_CAP)
+			it->cap = w->capv[islot];
+		out->inv_n++;
+	}
+	for (i = 0; i < out->inv_n; i++) {
+		uint32_t islot = ecs_find(w, out->inv[i].object_id);
+
+		if (islot != ECS_NONE)
+			destroy_slot(w, islot);
+	}
+	destroy_slot(w, slot);
+	store_touch();
+	return 0;
+}
+
+int ruleset6_attach(void *state, const struct ruleset6_body *in, int32_t x, int32_t y)
+{
+	struct ecs_world *w;
+	uint32_t slot;
+	uint32_t items[8];
+	uint32_t nitem = 0;
+	uint32_t i;
+	uint16_t code;
+	uint32_t detail;
+
+	ruleset6_use(state);
+	if (rs6 == NULL || in == NULL || in->object_id == 0 || in->inv_n > 8)
+		return -1;
+	w = rs6;
+	if (ecs_find(w, in->object_id) != ECS_NONE)
+		return -1;
+	for (i = 0; i < in->inv_n; i++) {
+		uint32_t j;
+
+		if (in->inv[i].object_id == 0 || in->inv[i].object_id == in->object_id)
+			return -1;
+		if (ecs_find(w, in->inv[i].object_id) != ECS_NONE)
+			return -1;
+		for (j = 0; j < i; j++) {
+			if (in->inv[j].object_id == in->inv[i].object_id)
+				return -1;
+		}
+	}
+	if (!cell_enterable(w, ECS_NONE, x, y, &code, &detail))
+		return -1;
+	slot = ecs_spawn(w, in->object_id);
+	if (slot == ECS_NONE)
+		return -1;
+	for (i = 0; i < in->inv_n; i++) {
+		uint32_t islot = ecs_spawn(w, in->inv[i].object_id);
+
+		if (islot == ECS_NONE) {
+			destroy_spawned(w, slot, items, nitem);
+			return -1;
+		}
+		items[nitem++] = islot;
+	}
+	if (in->account != 0 && ecs_set_player(w, slot, in->account) != 0) {
+		destroy_spawned(w, slot, items, nitem);
+		return -1;
+	}
+	ecs_set_kind(w, slot, in->kind);
+	if (in->name_len != 0)
+		ecs_set_name(w, slot, in->name, in->name_len > 32 ? 32 : in->name_len);
+	w->gm[slot] = in->gm;
+	w->ident_actor[slot] = in->actor_id;
+	w->caste_id[slot] = in->caste_id;
+	w->health[slot] = in->health;
+	w->thirst[slot] = in->thirst;
+	w->hunger[slot] = in->hunger;
+	w->ident_kind[slot] = in->ident_kind;
+	w->ident_singleton[slot] = in->ident_singleton;
+	if (in->caste_len != 0 && in->caste_len <= 32) {
+		w->caste_len[slot] = in->caste_len;
+		memcpy(w->caste[slot], in->caste, in->caste_len);
+	}
+	if (in->ident_kind != 0)
+		w->mask[slot] |= ECS_VITALS | ECS_IDENTITY;
+	for (i = 0; i < nitem; i++) {
+		const struct ruleset6_item *it = &in->inv[i];
+
+		ecs_set_kind(w, items[i], it->kind);
+		if (it->name_len != 0)
+			ecs_set_name(w, items[i], it->name, it->name_len > 32 ? 32 : it->name_len);
+		ecs_set_qty(w, items[i], it->qty);
+		ecs_set_cap(w, items[i], it->cap);
+		if (ecs_inv_add(w, slot, it->object_id) != 0) {
+			destroy_spawned(w, slot, items, nitem);
+			return -1;
+		}
+	}
+	place(w, slot, x, y);
+	note_spawn_id(w, in->object_id);
+	for (i = 0; i < in->inv_n; i++)
+		note_spawn_id(w, in->inv[i].object_id);
+	store_touch();
+	return 0;
 }
 
 void ruleset6_set_log(ruleset6_log_fn fn)
@@ -5737,6 +6074,8 @@ void ruleset6_clock(uint64_t *tick, uint64_t *gen, uint64_t *world)
 
 void ruleset6_request_full(void)
 {
+	if (tls_rt == NULL)
+		return;
 	publish_force_full = 1;
 }
 
@@ -5847,10 +6186,46 @@ static void gen_inset_mountains(uint8_t *g,
 	}
 }
 
-/* Distance to a cell that is not water. 0 when none lies within maxd.
- * Off the map is not land.
+/* Terrain at (x, y). Inside the leaf, the cell. On a cardinal
+ * strip just outside, the block type of that edge. -1 when the
+ * side was not given, or when the cell is a diagonal corner.
+ * A block type covers the twenty outside cells of that block.
  */
-static int gen_shore_dist(const uint8_t *src, int x, int y, int maxd)
+static int gen_at(const uint8_t *g, int x, int y, const uint8_t *north, const uint8_t *east,
+		  const uint8_t *south, const uint8_t *west)
+{
+	if (x >= 0 && y >= 0 && x < (int)RULESET6_SIDE && y < (int)RULESET6_SIDE)
+		return g[(uint32_t)y * RULESET6_SIDE + (uint32_t)x];
+	if (y >= (int)RULESET6_SIDE && y < (int)RULESET6_SIDE + (int)RULESET6_BLOCK && x >= 0 &&
+	    x < (int)RULESET6_SIDE) {
+		if (north == NULL)
+			return -1;
+		return north[(uint32_t)x / RULESET6_BLOCK];
+	}
+	if (y < 0 && y >= -(int)RULESET6_BLOCK && x >= 0 && x < (int)RULESET6_SIDE) {
+		if (south == NULL)
+			return -1;
+		return south[(uint32_t)x / RULESET6_BLOCK];
+	}
+	if (x >= (int)RULESET6_SIDE && x < (int)RULESET6_SIDE + (int)RULESET6_BLOCK && y >= 0 &&
+	    y < (int)RULESET6_SIDE) {
+		if (east == NULL)
+			return -1;
+		return east[(uint32_t)y / RULESET6_BLOCK];
+	}
+	if (x < 0 && x >= -(int)RULESET6_BLOCK && y >= 0 && y < (int)RULESET6_SIDE) {
+		if (west == NULL)
+			return -1;
+		return west[(uint32_t)y / RULESET6_BLOCK];
+	}
+	return -1;
+}
+
+/* Distance to a cell that is not water. 0 when none lies within maxd.
+ * An absent outside cell is not land.
+ */
+static int gen_shore_dist(const uint8_t *src, int x, int y, int maxd, const uint8_t *north,
+			  const uint8_t *east, const uint8_t *south, const uint8_t *west)
 {
 	int best = 0;
 	int dy;
@@ -5862,13 +6237,13 @@ static int gen_shore_dist(const uint8_t *src, int x, int y, int maxd)
 			int nx = x + dx;
 			int ny = y + dy;
 			int man = dx < 0 ? -dx : dx;
+			int t;
 
 			man += dy < 0 ? -dy : dy;
 			if (man == 0 || man > maxd)
 				continue;
-			if (nx < 0 || ny < 0 || nx >= RULESET6_SIDE || ny >= RULESET6_SIDE)
-				continue;
-			if (src[(uint32_t)ny * RULESET6_SIDE + (uint32_t)nx] == PROTO_TERRAIN_WATER)
+			t = gen_at(src, nx, ny, north, east, south, west);
+			if (t < 0 || t == PROTO_TERRAIN_WATER)
 				continue;
 			if (best == 0 || man < best)
 				best = man;
@@ -5880,7 +6255,8 @@ static int gen_shore_dist(const uint8_t *src, int x, int y, int maxd)
 /* The band sits inside the water. Movement is cardinal, so the corner
  * where two water blocks meet has to be coast or the step cannot pass.
  */
-static int gen_coast(uint8_t *g)
+static int gen_coast(uint8_t *g, const uint8_t *north, const uint8_t *east, const uint8_t *south,
+		     const uint8_t *west)
 {
 	uint8_t *src = malloc((size_t)RULESET6_SIDE * RULESET6_SIDE);
 	uint32_t y;
@@ -5894,7 +6270,7 @@ static int gen_coast(uint8_t *g)
 		for (x = 0; x < RULESET6_SIDE; x++) {
 			if (src[y * RULESET6_SIDE + x] != PROTO_TERRAIN_WATER)
 				continue;
-			if (gen_shore_dist(src, (int)x, (int)y, 2) == 0)
+			if (gen_shore_dist(src, (int)x, (int)y, 2, north, east, south, west) == 0)
 				continue;
 			g[y * RULESET6_SIDE + x] = PROTO_TERRAIN_COAST;
 		}
@@ -5931,10 +6307,13 @@ static int gen_majority(uint8_t *g)
 /* Majority can put water back against land. The water cell becomes
  * coast. A mountain left against water becomes plains.
  */
-static int gen_repair_shore(uint8_t *g)
+static int gen_repair_shore(uint8_t *g, const uint8_t *north, const uint8_t *east,
+			    const uint8_t *south, const uint8_t *west)
 {
 	uint8_t *src = malloc((size_t)RULESET6_SIDE * RULESET6_SIDE);
 	uint32_t y;
+	static const int dxs[4] = { 0, 0, -1, 1 };
+	static const int dys[4] = { -1, 1, 0, 0 };
 
 	if (src == NULL)
 		return -1;
@@ -5944,24 +6323,20 @@ static int gen_repair_shore(uint8_t *g)
 
 		for (x = 0; x < RULESET6_SIDE; x++) {
 			uint8_t t = src[y * RULESET6_SIDE + x];
-			uint8_t nb[4];
 			int water = 0;
 			int land = 0;
 			int i;
-			int n = 0;
 
-			if (y > 0)
-				nb[n++] = src[(y - 1u) * RULESET6_SIDE + x];
-			if (y + 1u < RULESET6_SIDE)
-				nb[n++] = src[(y + 1u) * RULESET6_SIDE + x];
-			if (x > 0)
-				nb[n++] = src[y * RULESET6_SIDE + (x - 1u)];
-			if (x + 1u < RULESET6_SIDE)
-				nb[n++] = src[y * RULESET6_SIDE + (x + 1u)];
-			for (i = 0; i < n; i++) {
-				if (nb[i] == PROTO_TERRAIN_WATER)
+			for (i = 0; i < 4; i++) {
+				int nb = gen_at(src, (int)x + dxs[i], (int)y + dys[i], north, east,
+						south, west);
+
+				if (nb < 0)
+					continue;
+				if (nb == PROTO_TERRAIN_WATER)
 					water = 1;
-				else if (nb[i] != PROTO_TERRAIN_COAST)
+				else if (nb == PROTO_TERRAIN_PLAINS || nb == PROTO_TERRAIN_FOREST ||
+					 nb == PROTO_TERRAIN_MOUNTAIN)
 					land = 1;
 			}
 			if (t == PROTO_TERRAIN_WATER && land)
@@ -5974,25 +6349,17 @@ static int gen_repair_shore(uint8_t *g)
 	return 0;
 }
 
-static int gen_edge(uint8_t *g, const uint8_t *edge, int side)
+/* Ten block types, or NULL. A NULL side has no outside cells.
+ */
+static int gen_border(const uint8_t *edge)
 {
 	uint32_t i;
 
 	if (edge == NULL)
 		return 0;
-	for (i = 0; i < RULESET6_SIDE; i++) {
+	for (i = 0; i < RULESET6_COARSE; i++) {
 		if (!gen_terrain(edge[i]))
 			return -1;
-	}
-	for (i = 0; i < RULESET6_SIDE; i++) {
-		if (side == 0)
-			g[i] = edge[i];
-		else if (side == 1)
-			g[i * RULESET6_SIDE + (RULESET6_SIDE - 1u)] = edge[i];
-		else if (side == 2)
-			g[(RULESET6_SIDE - 1u) * RULESET6_SIDE + i] = edge[i];
-		else
-			g[i * RULESET6_SIDE] = edge[i];
 	}
 	return 0;
 }
@@ -6069,7 +6436,13 @@ static int ruleset6_generate(uint64_t seed, uint32_t leaf_index, const uint8_t *
 		return -1;
 	*bytes = NULL;
 	*nbytes = 0;
-	if (paint != NULL) {
+	if (gen_border(north) != 0 || gen_border(east) != 0 || gen_border(south) != 0 ||
+	    gen_border(west) != 0)
+		return -1;
+	if (paint == NULL) {
+		if (north != NULL || east != NULL || south != NULL || west != NULL)
+			return -1;
+	} else {
 		for (i = 0; i < RULESET6_PAINT; i++) {
 			if (paint[i] != 0 && !gen_terrain(paint[i]))
 				return -1;
@@ -6100,15 +6473,11 @@ static int ruleset6_generate(uint64_t seed, uint32_t leaf_index, const uint8_t *
 		}
 		gen_blocks(g, coarse, seed, leaf_index);
 		gen_inset_mountains(g, coarse);
-		if (gen_coast(g) != 0 || gen_majority(g) != 0 || gen_repair_shore(g) != 0) {
+		if (gen_coast(g, north, east, south, west) != 0 || gen_majority(g) != 0 ||
+		    gen_repair_shore(g, north, east, south, west) != 0) {
 			free(g);
 			return -1;
 		}
-	}
-	if (gen_edge(g, north, 0) != 0 || gen_edge(g, east, 1) != 0 || gen_edge(g, south, 2) != 0 ||
-	    gen_edge(g, west, 3) != 0) {
-		free(g);
-		return -1;
 	}
 	rc = gen_store(g, seed, bytes, nbytes);
 	free(g);

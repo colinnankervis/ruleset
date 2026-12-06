@@ -79,6 +79,7 @@ struct ecs_world {
 	struct proto_map6_cell cells[PROTO_MAP6_CELL_CAP];
 	struct proto_map6_result results[PROTO_MAP6_RESULT_CAP];
 	uint32_t result_n;
+	void *rt;
 };
 
 static uint32_t ecs_mix(uint64_t key, uint32_t cap)
