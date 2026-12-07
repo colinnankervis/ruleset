@@ -72,6 +72,8 @@ struct ecs_world {
 	uint64_t generation;
 	uint64_t world_version; /* not generation, not sim_tick */
 	uint64_t agent_version[ECS_MAX]; /* per slot, 0 until that agent changes */
+	uint64_t cross_actor; /* pending crossing stamp, else 0 */
+	uint64_t cross_version; /* post-step value for cross_actor */
 	uint32_t cell_count;
 	uint32_t width;
 	uint32_t height;

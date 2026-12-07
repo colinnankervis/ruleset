@@ -19,6 +19,8 @@ int ruleset6_test_shift(uint64_t self_id, uint16_t action);
 int ruleset6_test_at(uint64_t self_id, int32_t *x, int32_t *y);
 int ruleset6_test_clock(uint64_t *tick, uint64_t *world);
 int ruleset6_test_agent_version(uint64_t object_id, uint64_t *out);
+int ruleset6_test_set_agent_version(uint64_t object_id, uint64_t version);
+int ruleset6_test_last_agent(uint64_t *out);
 int ruleset6_test_qty(uint64_t object_id, int32_t *out);
 int ruleset6_test_capability(void *image, uint64_t actor, const char *text, uint16_t *code,
 			     uint32_t *flag);
@@ -27,6 +29,8 @@ int ruleset6_test_give(uint64_t account, uint32_t kind, const char *name, uint16
 		       int32_t qty, uint64_t *out_id);
 int ruleset6_test_body(uint64_t object_id, uint32_t *kind, uint64_t *actor, uint32_t *caste,
 		       uint32_t *inv_n, int32_t *qty, int *minded);
+int ruleset6_test_set_empty_pack(uint64_t object_id);
+int ruleset6_test_has_pack(uint64_t object_id, uint32_t *n);
 int ruleset6_test_afford_has(uint64_t actor, uint16_t action, uint64_t entity);
 int ruleset6_test_afford_n(uint64_t actor, uint32_t *out);
 int ruleset6_test_events_clear(void);
@@ -173,6 +177,28 @@ static const struct proto_map6_tail *map6_tail(const struct proto_map6_chunk *ch
 	return (const struct proto_map6_tail *)(base + off);
 }
 
+static const struct proto_map6_cargo_pack *map6_pack(const struct proto_map6_chunk *chunk,
+						    uint64_t key)
+{
+	const struct proto_map6_tail *tail = map6_tail(chunk);
+	const struct proto_map6_pub *pubs = (const struct proto_map6_pub *)(tail + 1);
+	const struct proto_map6_result *results =
+		(const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	const struct proto_map6_cargos *cargos =
+		(const struct proto_map6_cargos *)(results + PROTO_MAP6_RESULT_CAP);
+	uint32_t i;
+	uint32_t n;
+
+	n = cargos->pack_count;
+	if (n > PROTO_MAP6_CARGO_PACKS)
+		return NULL;
+	for (i = 0; i < n; i++) {
+		if (cargos->packs[i].account_id == key)
+			return &cargos->packs[i];
+	}
+	return NULL;
+}
+
 static void post_claim(const struct sim_ruleset *rs, void *image, uint32_t caste,
 		       uint32_t account)
 {
@@ -186,9 +212,9 @@ static void post_claim(const struct sim_ruleset *rs, void *image, uint32_t caste
 	rs->apply(image, &slot);
 }
 
-/* A hall with a free id slot publishes the bit, including one whose
- * quantity already fills its capacity. Eight items and a deer do not.
- * Claim restamps that caste and publishes nothing.
+/* A hall publishes a pack. Room is count against cap. Quantity
+ * does not fill a slot. Eight ids leave count == cap. Flags stay
+ * clear. Claim restamps that caste and publishes nothing.
  */
 static void test_room(const struct sim_ruleset *rs, void *image)
 {
@@ -224,12 +250,33 @@ static void test_room(const struct sim_ruleset *rs, void *image)
 	rs->apply(image, &tick);
 	chunk = image;
 	obj = map6_object(chunk, open_id);
-	expect(obj != NULL && obj->flags == (uint32_t)PROTO_OBJECT_TAKES_ONE, "open hall bit");
+	expect(obj != NULL && obj->flags == 0, "open hall flags");
+	{
+		const struct proto_map6_cargo_pack *pack =
+			map6_pack(chunk, proto_cargo_container_key(open_id));
+
+		expect(pack != NULL && pack->count == 0 && pack->cap == PROTO_MAP6_CARGO_CAP,
+		       "open hall pack");
+	}
 	obj = map6_object(chunk, full_id);
-	expect(obj != NULL && obj->flags == (uint32_t)PROTO_OBJECT_TAKES_ONE,
-	       "full quantity still has a slot");
+	expect(obj != NULL && obj->flags == 0, "full quantity leaves flags clear");
+	{
+		const struct proto_map6_cargo_pack *pack =
+			map6_pack(chunk, proto_cargo_container_key(full_id));
+
+		expect(pack != NULL && pack->count == 0 && pack->cap == PROTO_MAP6_CARGO_CAP,
+		       "full quantity still has a slot");
+	}
 	obj = map6_object(chunk, packed_id);
-	expect(obj != NULL && obj->flags == 0, "packed hall bit");
+	expect(obj != NULL && obj->flags == 0, "packed hall flags");
+	{
+		const struct proto_map6_cargo_pack *pack =
+			map6_pack(chunk, proto_cargo_container_key(packed_id));
+
+		expect(pack != NULL && pack->count == pack->cap &&
+			       pack->cap == PROTO_MAP6_CARGO_CAP,
+		       "eight ids fill the pack");
+	}
 	obj = map6_object(chunk, deer_id);
 	expect(obj != NULL && obj->flags == 0, "deer flags");
 	obj = map6_object(chunk, mine);
@@ -311,6 +358,39 @@ static void test_same_tick(const struct sim_ruleset *rs, void *image)
 	expect(ruleset6_test_unit(80, 82, 7, &walker) == 0, "place walker");
 	harvest_actor = PROTO_UNIT_ACTOR_BASE + harvester;
 	walker_actor = PROTO_UNIT_ACTOR_BASE + walker;
+
+	expect(ruleset6_test_clock(&tick_now, &world) == 0, "clock before verb");
+	expect(ruleset6_test_agent_version(harvester, &agent) == 0, "harvester agent before verb");
+	expect(cap_text(text, sizeof text, tick_now, world, agent, harvest_actor, "harvest", deer,
+			"one") > 0,
+	       "verb text");
+	{
+		struct proto_action verb;
+		uint32_t results = 0;
+
+		memset(&tick, 0, sizeof tick);
+		tick.actor_id = harvest_actor;
+		tick.seq = 4;
+		expect(ruleset6_capability_verb(image, &tick, (const uint8_t *)text,
+						(uint32_t)strlen(text), &verb) == 0,
+		       "harvest capability is a verb");
+		expect(verb.action_id == (uint16_t)PROTO_ACTION_HARVEST && verb.target_id == deer &&
+			       verb.x == 0 && verb.y == 0 && verb.seq == 4 &&
+			       verb.actor_id == harvest_actor && verb.token_len == 3 &&
+			       memcmp(verb.resume_token, "one", 3) == 0,
+		       "verb names the harvest");
+		expect(ruleset6_test_qty(deer, &qty) == 0 && qty == 5, "verb does not cut the deer");
+		expect(ruleset6_test_result_n(&results) == 0 && results == 0,
+		       "verb records nothing");
+		expect(cap_text(text, sizeof text, tick_now, world, agent, walker_actor, "move-to",
+				mark, "one") > 0,
+		       "move verb text");
+		expect(ruleset6_capability_verb(image, &tick, (const uint8_t *)text,
+						(uint32_t)strlen(text), &verb) == 1,
+		       "move stays on the actor leaf");
+		expect(ruleset6_test_result_n(&results) == 0 && results == 0,
+		       "move verb records nothing");
+	}
 
 	memset(&tick, 0, sizeof tick);
 	rs->apply(image, &tick);
@@ -594,6 +674,12 @@ static void test_lives(const struct sim_ruleset *rs, void *image)
 		return;
 	unit = obj->object_id;
 	expect(obj->actor_id == PROTO_UNIT_ACTOR_BASE + unit, "unit token length 2 bound a mind");
+	{
+		const struct proto_map6_cargo_pack *pack = map6_pack(chunk, obj->actor_id);
+
+		expect(pack != NULL && pack->count == 0 && pack->cap == PROTO_MAP6_CARGO_CAP,
+		       "born unit publishes an empty pack");
+	}
 	expect(ruleset6_test_stock(unit, 1) == 0, "stock one meat");
 	expect(ruleset6_test_events_clear() == 0, "clear unit death");
 	post_cell(rs, image, gm, (uint16_t)PROTO_ACTION_DEATH, 100, 104);
@@ -1087,10 +1173,17 @@ static void test_shapes(const struct sim_ruleset *rs, void *image)
 	post_action(rs, image, gm, (uint16_t)PROTO_ACTION_CREATE, 160, 161, RULESET6_KIND_BAG);
 	chunk = image;
 	obj = designation_at(chunk, 160, 161, RULESET6_KIND_BAG);
-	expect(obj != NULL && (obj->flags & (uint32_t)PROTO_OBJECT_TAKES_ONE) != 0, "bag flag");
+	expect(obj != NULL && obj->flags == 0, "bag flag");
 	if (obj == NULL)
 		return;
 	bag = obj->object_id;
+	{
+		const struct proto_map6_cargo_pack *pack =
+			map6_pack(chunk, proto_cargo_container_key(bag));
+
+		expect(pack != NULL && pack->count == 0 && pack->cap == PROTO_MAP6_CARGO_CAP,
+		       "open bag pack");
+	}
 	expect(ruleset6_test_body(bag, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
 		       kind == RULESET6_KIND_BAG && minded == 0 && inv_n == 0 && qty == 0,
 	       "bag stores no mind");
@@ -1280,9 +1373,8 @@ static const struct proto_map6_publish *map6_publish(const struct proto_map6_chu
 	const struct proto_map6_pub *pubs = (const struct proto_map6_pub *)(tail + 1);
 	const struct proto_map6_result *results =
 		(const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
-	const struct proto_map6_affords *affords =
-		(const struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
-	const struct proto_map6_cargos *cargos = (const struct proto_map6_cargos *)(affords + 1);
+	const struct proto_map6_cargos *cargos =
+		(const struct proto_map6_cargos *)(results + PROTO_MAP6_RESULT_CAP);
 
 	return (const struct proto_map6_publish *)(cargos + 1);
 }
@@ -1366,7 +1458,8 @@ static void test_carried_view(const struct sim_ruleset *rs, void *image)
 	chunk = image;
 	obj = map6_object(chunk, body);
 	expect(obj != NULL && obj->x == 122 && obj->y == 123 && obj->actor_id == account &&
-		       obj->flags == (uint32_t)PROTO_OBJECT_CARRIED,
+		       obj->flags ==
+			       ((uint32_t)PROTO_OBJECT_CARRIED | (uint32_t)PROTO_OBJECT_GM),
 	       "player view sits on the unit");
 	expect(map6_object(chunk, meat) == NULL, "meat is not a view");
 	close_empty(rs, image);
@@ -1380,7 +1473,8 @@ static void test_carried_view(const struct sim_ruleset *rs, void *image)
 	chunk = image;
 	obj = map6_object(chunk, body);
 	expect(obj != NULL && obj->x == 123 && obj->y == 123 &&
-		       obj->flags == (uint32_t)PROTO_OBJECT_CARRIED,
+		       obj->flags ==
+			       ((uint32_t)PROTO_OBJECT_CARRIED | (uint32_t)PROTO_OBJECT_GM),
 	       "player view follows the unit");
 	close_empty(rs, image);
 	chunk = image;
@@ -1392,7 +1486,8 @@ static void test_carried_view(const struct sim_ruleset *rs, void *image)
 	       "drop of the player");
 	chunk = image;
 	obj = map6_object(chunk, body);
-	expect(obj != NULL && obj->x == 122 && obj->y == 122 && obj->flags == 0,
+	expect(obj != NULL && obj->x == 122 && obj->y == 122 &&
+		       obj->flags == (uint32_t)PROTO_OBJECT_GM,
 	       "a dropped player has its own cell");
 
 	close_empty(rs, image);
@@ -1410,7 +1505,8 @@ static void test_carried_view(const struct sim_ruleset *rs, void *image)
 	chunk = image;
 	obj = map6_object(chunk, body);
 	expect(obj != NULL && obj->x == 124 && obj->y == 123 &&
-		       obj->flags == (uint32_t)PROTO_OBJECT_CARRIED,
+		       obj->flags ==
+			       ((uint32_t)PROTO_OBJECT_CARRIED | (uint32_t)PROTO_OBJECT_GM),
 	       "player view sits on the bag");
 	expect(ruleset6_test_unit(124, 124, 24, &other) == 0, "bag carrier");
 	close_empty(rs, image);
@@ -1424,7 +1520,8 @@ static void test_carried_view(const struct sim_ruleset *rs, void *image)
 	chunk = image;
 	obj = map6_object(chunk, body);
 	expect(obj != NULL && obj->x == 124 && obj->y == 124 &&
-		       obj->flags == (uint32_t)PROTO_OBJECT_CARRIED,
+		       obj->flags ==
+			       ((uint32_t)PROTO_OBJECT_CARRIED | (uint32_t)PROTO_OBJECT_GM),
 	       "player view walks out to the bag carrier");
 	expect(map6_object(chunk, bag) == NULL, "a mindless bag is not a view");
 	expect(map6_object(chunk, meat) == NULL, "nested meat is not a view");
@@ -1537,6 +1634,7 @@ static void test_cross(const struct sim_ruleset *rs)
 	int32_t y = -1;
 	uint32_t kind = 0;
 	uint64_t actor = 0;
+	uint64_t agent = 0;
 	uint32_t caste = 0;
 	uint32_t inv_n = 0;
 	int32_t qty = 0;
@@ -1561,20 +1659,71 @@ static void test_cross(const struct sim_ruleset *rs)
 	}
 	ruleset6_use(ia);
 	expect(ruleset6_test_unit(10, 10, 9, &id) == 0 && id != 0, "plant on a");
+	expect(ruleset6_test_agent_version(id, &agent) == 0 && agent == 0, "fresh unit counter is 0");
 	memset(&body, 0, sizeof body);
-	expect(ruleset6_detach(ia, id, &body) == 0 && body.object_id == id, "detach from a");
+	expect(ruleset6_detach(ia, id, &body) == 0 && body.object_id == id &&
+		       body.agent_version == 0 && body.has_inv == 0,
+	       "detach from a");
 	expect(ruleset6_test_body(id, &kind, &actor, &caste, &inv_n, &qty, &minded) != 0,
 	       "gone from a");
 	ruleset6_use(ib);
 	expect(ruleset6_test_set_terrain(20, 21, PROTO_TERRAIN_PLAINS) == 0, "dest plains");
 	expect(ruleset6_attach(ib, &body, 20, 21) == 0, "attach on b");
 	expect(ruleset6_test_at(id, &x, &y) == 0 && x == 20 && y == 21, "present on b");
+	expect(ruleset6_test_agent_version(id, &agent) == 0 && agent == 0,
+	       "plain attach of a fresh unit installs 0");
 	expect(ruleset6_test_body(id, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
 		       kind == RULESET6_KIND_UNIT && caste == 9 && minded == 1 &&
 		       actor == PROTO_UNIT_ACTOR_BASE + id,
 	       "body kept");
 	ruleset6_use(ia);
 	expect(ruleset6_test_at(id, &x, &y) != 0, "still gone from a");
+	ruleset6_use(ib);
+	expect(ruleset6_test_set_agent_version(id, 15) == 0, "store 15");
+	memset(&body, 0, sizeof body);
+	expect(ruleset6_detach(ib, id, &body) == 0 && body.agent_version == 15, "detach carries 15");
+	{
+		struct proto_action step;
+		uint16_t code = 0;
+		uint64_t target = 0;
+		uint64_t stamped = 0;
+		struct ruleset6_body land;
+
+		memset(&step, 0, sizeof step);
+		step.actor_id = body.actor_id;
+		step.action_id = (uint16_t)PROTO_ACTION_S;
+		step.seq = 7;
+		ruleset6_note_crossed(ib, &step);
+		expect(ruleset6_test_last_result(&code, &target) == 0 &&
+			       code == (uint16_t)PROTO_RESULT_OK,
+		       "crossing records ok");
+		expect(ruleset6_test_last_agent(&stamped) == 0 && stamped == 16, "crossing stamps 16");
+		ruleset6_use(ia);
+		expect(ruleset6_test_set_terrain(30, 31, PROTO_TERRAIN_PLAINS) == 0, "source plains");
+		expect(ruleset6_attach(ia, &body, 30, 31) == 0, "restore attaches the pre-step body");
+		expect(ruleset6_test_agent_version(id, &agent) == 0 && agent == 15,
+		       "plain attach installs 15");
+		memset(&body, 0, sizeof body);
+		expect(ruleset6_detach(ia, id, &body) == 0 && body.agent_version == 15,
+		       "detach the restored body");
+		land = body;
+		land.agent_version = ruleset6_cross_post(&body);
+		expect(land.agent_version == 16, "land copy is the post-step counter");
+		expect(ruleset6_attach(ib, &land, 20, 21) == 0, "land the post-step counter");
+		expect(ruleset6_test_agent_version(id, &agent) == 0 && agent == 16,
+		       "destination installs 16");
+	}
+	expect(ruleset6_test_set_empty_pack(id) == 0, "empty pack on the landed unit");
+	memset(&body, 0, sizeof body);
+	expect(ruleset6_detach(ib, id, &body) == 0 && body.has_inv == 1 && body.inv_n == 0,
+	       "detach keeps an empty pack");
+	expect(ruleset6_attach(ia, &body, 30, 31) == 0, "attach the empty pack");
+	{
+		uint32_t n = 99;
+
+		expect(ruleset6_test_has_pack(id, &n) == 0 && n == 0,
+		       "destination keeps the empty pack");
+	}
 	free(a);
 	free(b);
 }
