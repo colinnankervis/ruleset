@@ -348,6 +348,22 @@ static void test_same_tick(const struct sim_ruleset *rs, void *image)
 
 	rs->apply(image, &tick);
 	expect(ruleset6_test_clock(&tick_now, &opened) == 0 && opened > world, "tick opened ahead");
+	{
+		const struct proto_map6_tail *kept = map6_tail(image);
+		const struct proto_map6_pub *pubs = (const struct proto_map6_pub *)(kept + 1);
+		const struct proto_map6_result *rows =
+			(const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+		int saw = 0;
+		uint32_t ri;
+
+		expect(kept->result_count >= 2u, "prior results stay published");
+		for (ri = 0; ri < kept->result_count && ri < PROTO_MAP6_RESULT_CAP; ri++) {
+			if (rows[ri].token_len == 13 &&
+			    memcmp(rows[ri].resume_token, "harvest-token", 13) == 0)
+				saw = 1;
+		}
+		expect(saw, "harvest echo survives the next publish");
+	}
 	expect(ruleset6_test_agent_version(walker, &agent) == 0 && agent > 0, "walker agent after step");
 	wx = sx;
 	wy = sy;

@@ -2991,6 +2991,15 @@ static void push_result(struct ecs_world *w, const struct proto_action *slot,
 {
 	struct proto_map6_result *row;
 
+	/* The next command on this leaf publishes before communication
+	 * may copy this image. Drop the oldest instead of the newest,
+	 * and do not clear the prefix at tick close.
+	 */
+	if (w->result_n >= PROTO_MAP6_RESULT_KEEP) {
+		memmove(w->results, w->results + 1,
+			(size_t)(PROTO_MAP6_RESULT_KEEP - 1u) * sizeof w->results[0]);
+		w->result_n = PROTO_MAP6_RESULT_KEEP - 1u;
+	}
 	if (w->result_n >= PROTO_MAP6_RESULT_CAP)
 		return;
 	row = &w->results[w->result_n++];
@@ -5190,7 +5199,10 @@ static void ruleset6_apply(void *state, const struct proto_action *slot)
 		note_rebuilt(tick, generation, rs6->world_version);
 		project(rs6, chunk);
 		write_publish(rs6, chunk);
-		rs6->result_n = 0;
+		/* result_n stays. The prefix is the newest
+		 * PROTO_MAP6_RESULT_KEEP rows, so a harvest echo is
+		 * still in the next publish.
+		 */
 		return;
 	}
 	if (!tick_latched) {
