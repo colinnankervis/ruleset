@@ -6539,6 +6539,47 @@ int ruleset6_entity_ids(void *state, uint64_t *ids, uint32_t cap, uint32_t *n)
 	return 0;
 }
 
+void ruleset6_face_actors(void *state, uint32_t count[4])
+{
+	struct ecs_world *w;
+	uint32_t i;
+	uint32_t side;
+
+	if (count == NULL)
+		return;
+	count[0] = 0;
+	count[1] = 0;
+	count[2] = 0;
+	count[3] = 0;
+	ruleset6_use(state);
+	if (rs6 == NULL)
+		return;
+	w = rs6;
+	side = w->width;
+	if (side == 0)
+		return;
+	for (i = 0; i < w->n; i++) {
+		uint32_t slot = w->dense[i];
+		int32_t x;
+		int32_t y;
+
+		if (w->ident_actor[slot] == 0)
+			continue;
+		if ((w->mask[slot] & ECS_POS) == 0)
+			continue;
+		x = w->x[slot];
+		y = w->y[slot];
+		if (y == (int32_t)side - 1)
+			count[0]++;
+		if (x == (int32_t)side - 1)
+			count[1]++;
+		if (y == 0)
+			count[2]++;
+		if (x == 0)
+			count[3]++;
+	}
+}
+
 void ruleset6_set_log(ruleset6_log_fn fn)
 {
 	log_fn = fn;

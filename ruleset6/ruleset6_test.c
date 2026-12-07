@@ -1905,6 +1905,45 @@ static void test_generate(const struct sim_ruleset *rs)
 	free(a);
 }
 
+/* count is north, east, south, west. A hall has no actor. */
+static void test_face(const struct sim_ruleset *rs)
+{
+	unsigned char *bytes = NULL;
+	size_t n = 0;
+	void *image = NULL;
+	uint64_t nbytes = 0;
+	uint64_t id = 0;
+	uint32_t count[4];
+
+	expect(rs->generate(3, 2, NULL, NULL, NULL, NULL, NULL, &bytes, &n) == 0 && bytes != NULL,
+	       "face gen");
+	if (bytes == NULL)
+		return;
+	expect(ruleset6_load_mem(bytes, n, &image, &nbytes) == 0 && image != NULL, "face load");
+	free(bytes);
+	if (image == NULL)
+		return;
+	ruleset6_use(image);
+	ruleset6_face_actors(image, count);
+	expect(count[0] == 0 && count[1] == 0 && count[2] == 0 && count[3] == 0, "empty rims");
+	expect(ruleset6_test_unit(0, 5, 1, &id) == 0 && id != 0, "west rim unit");
+	ruleset6_face_actors(image, count);
+	expect(count[0] == 0 && count[1] == 0 && count[2] == 0 && count[3] == 1, "west rim is one");
+	expect(ruleset6_test_unit(0, 0, 1, &id) == 0 && id != 0, "corner unit");
+	ruleset6_face_actors(image, count);
+	expect(count[0] == 0 && count[1] == 0 && count[2] == 1 && count[3] == 2,
+	       "corner counts west and south");
+	expect(ruleset6_test_unit(3, 3, 1, &id) == 0 && id != 0, "interior unit");
+	ruleset6_face_actors(image, count);
+	expect(count[0] == 0 && count[1] == 0 && count[2] == 1 && count[3] == 2,
+	       "interior adds nothing");
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, "hall", 4, 0, 8, 0, 100, &id) == 0 && id != 0,
+	       "west hall");
+	ruleset6_face_actors(image, count);
+	expect(count[0] == 0 && count[1] == 0 && count[2] == 1 && count[3] == 2,
+	       "a hall is not an actor");
+}
+
 int main(void)
 {
 	const char *path = "/tmp/ruleset6-fixture.str";
@@ -1995,6 +2034,7 @@ int main(void)
 	test_cross(rs);
 	test_issued(rs);
 	test_cell(rs);
+	test_face(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d failed\n", fails);
 		return 1;
