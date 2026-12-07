@@ -12,7 +12,7 @@ Kinds are the macros in `protocol/rulesets/ruleset6.h`: deer corpse 51, meat 11,
 
 A destination cell is enterable when it exists, its terrain is not water (1) or mountain (5), and no other positioned entity stands on it. A missing cell or blocked terrain returns `REJECTED`, and the terrain id is the detail for water and mountain. Another body returns `NOT_AFFORDED`. W, A, S, and D step one cell. The movement callback checks that the destination is still in the published map, then runs the same predicate.
 
-ENTER creates the player entity on an enterable cell and stores the account component. A second ENTER for that account leaves the entity where it is. When the positioned-player cap is already full, ENTER returns `FULL` and does not spawn. With flush off, LEAVE destroys that entity and the items it still holds. With flush on, LEAVE keeps the entity, its cell, its inventory, and its account component. The game-master bit is cleared on LEAVE and is not written to the store.
+ENTER creates the player entity on an enterable cell and stores the account component. A second ENTER for that account leaves the entity where it is. When the positioned-player cap is already full, ENTER returns `FULL` and does not spawn. LEAVE keeps the entity, its cell, its inventory, and its account component, whether flush is on or off. Flush only decides whether the leaf is written to disk. The game-master bit is cleared on LEAVE and is not written to the store.
 
 ## Harvest, deposit, pickup, and drop
 

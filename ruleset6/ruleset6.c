@@ -3382,7 +3382,7 @@ static int parse_spawn(const char *s, uint16_t len, int32_t *x, int32_t *y)
 	uint16_t used;
 	uint16_t i;
 
-	if (s == NULL || len < 7 || len > 64)
+	if (s == NULL || len < 7 || len > 56)
 		return -1;
 	if (s[0] != 'x' || s[1] != ':')
 		return -1;
@@ -3407,7 +3407,7 @@ static int spawn_cell(const struct ecs_world *w, const struct proto_enter *enter
 	uint16_t code;
 	uint32_t detail;
 
-	if (!set || enter->spawn_len == 0 || enter->spawn_len > 64)
+	if (!set || enter->spawn_len == 0 || enter->spawn_len > 56)
 		return first_walkable(w, x, y);
 	if (parse_spawn(enter->spawn, enter->spawn_len, &sx, &sy) != 0)
 		return first_walkable(w, x, y);
@@ -3533,9 +3533,6 @@ static void leave_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 			 const struct proto_action *slot)
 {
 	uint32_t who;
-	uint64_t held[ECS_INV_CAP];
-	uint32_t n;
-	uint32_t i;
 
 	who = player_slot(w, slot->actor_id);
 	if (who == ECS_NONE) {
@@ -3543,32 +3540,11 @@ static void leave_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 		return;
 	}
 	/* The role arrived with this login. A kept body is not a
-	 * game master until the next ENTER.
+	 * game master until the next ENTER. Flush does not decide
+	 * this. The body, the cell, the inventory, and the account
+	 * stay. A later login finds this object.
 	 */
 	w->gm[who] = 0;
-	/* Flush keeps the entity so the same account loads back onto
-	 * this object, at this cell, with this designation.
-	 */
-	if (persist_on) {
-		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
-		return;
-	}
-	n = w->inv_n[who];
-	if (n > ECS_INV_CAP)
-		n = ECS_INV_CAP;
-	for (i = 0; i < n; i++)
-		held[i] = w->inv[who][i];
-	for (i = 0; i < n; i++) {
-		uint32_t item = ecs_find(w, held[i]);
-
-		if (item != ECS_NONE) {
-			note_destroyed(w, slot->actor_id, held[i], w->id[who], "leave");
-			destroy_slot(w, item);
-		}
-	}
-	note_destroyed(w, slot->actor_id, w->id[who], 0, "leave");
-	destroy_slot(w, who);
-	store_touch();
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
 
