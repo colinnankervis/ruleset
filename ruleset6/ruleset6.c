@@ -34,6 +34,37 @@
 #define CONTACT_CAP 128u
 #define RULESET6_WORLD_CAP 64u
 
+/* One counter for every world in this process. A burned id is not reused. */
+static uint64_t issued = RULESET6_ITEM_BASE;
+
+static uint64_t take_id(void)
+{
+	uint64_t id;
+
+	id = __atomic_fetch_add(&issued, 1, __ATOMIC_RELAXED);
+	if (id == 0 || id >= PROTO_PLAYER_OBJECT_BASE)
+		return 0;
+	if (id > UINT64_MAX - PROTO_UNIT_ACTOR_BASE)
+		return 0;
+	return id;
+}
+
+/* A stored or arriving id stays reserved. Player ids are not in this range. */
+static void note_issued(uint64_t id)
+{
+	uint64_t cur;
+
+	if (id == 0 || id >= PROTO_PLAYER_OBJECT_BASE || id == UINT64_MAX)
+		return;
+	id++;
+	cur = __atomic_load_n(&issued, __ATOMIC_RELAXED);
+	while (id > cur) {
+		if (__atomic_compare_exchange_n(&issued, &cur, id, 0, __ATOMIC_RELAXED,
+						__ATOMIC_RELAXED))
+			return;
+	}
+}
+
 struct contact_pair {
 	uint32_t caste;
 	uint32_t kind;
@@ -614,6 +645,7 @@ static int parse_obj6(struct ecs_world *w, const unsigned char *bytes, size_t n)
 			return -1;
 		if (id >= w->next_id && id < PROTO_PLAYER_OBJECT_BASE)
 			w->next_id = id + 1u;
+		note_issued(id);
 		for (i = 0; i < comps; i++) {
 			uint16_t type;
 			uint16_t sz;
@@ -3117,9 +3149,13 @@ static void harvest_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 		finish_action(w, chunk, slot, code, 0);
 		return;
 	}
+	item_id = take_id();
+	if (item_id == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
 	old_qty = w->qty[deer];
 	w->qty[deer]--;
-	item_id = w->next_id++;
 	item = ecs_spawn(w, item_id);
 	if (item == ECS_NONE) {
 		w->qty[deer]++;
@@ -3938,11 +3974,11 @@ static void birth_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
 		return;
 	}
-	if (w->next_id == 0 || w->next_id > UINT64_MAX - PROTO_UNIT_ACTOR_BASE) {
+	id = take_id();
+	if (id == 0) {
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
 		return;
 	}
-	id = w->next_id++;
 	actor = PROTO_UNIT_ACTOR_BASE + id;
 	spawned = ecs_spawn(w, id);
 	if (spawned == ECS_NONE) {
@@ -4083,7 +4119,11 @@ static void create_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 		return;
 	}
 	kind = (uint32_t)slot->target_id;
-	id = w->next_id++;
+	id = take_id();
+	if (id == 0) {
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return;
+	}
 	spawned = ecs_spawn(w, id);
 	if (spawned == ECS_NONE) {
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0);
@@ -5876,6 +5916,7 @@ static void note_spawn_id(struct ecs_world *w, uint64_t id)
 {
 	if (id >= w->next_id && id < PROTO_PLAYER_OBJECT_BASE)
 		w->next_id = id + 1u;
+	note_issued(id);
 }
 
 static void destroy_spawned(struct ecs_world *w, uint32_t body, const uint32_t *items,
@@ -6045,6 +6086,459 @@ int ruleset6_attach(void *state, const struct ruleset6_body *in, int32_t x, int3
 	return 0;
 }
 
+static void fill_carried(const struct ecs_world *w, uint32_t islot, struct ruleset6_item *it)
+{
+	memset(it, 0, sizeof *it);
+	it->object_id = w->id[islot];
+	if (w->mask[islot] & ECS_KIND)
+		it->kind = w->kind[islot];
+	if (w->mask[islot] & ECS_NAME)
+		copy_text(it->name, &it->name_len, w->name[islot], w->name_len[islot]);
+	if (w->mask[islot] & ECS_QTY)
+		it->qty = w->qty[islot];
+	if (w->mask[islot] & ECS_CAP)
+		it->cap = w->capv[islot];
+}
+
+static int cell_refused(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			const struct proto_action *slot, uint16_t code)
+{
+	finish_action(w, chunk, slot, code, 0);
+	return -1;
+}
+
+int ruleset6_cell_auth(void *state, const struct proto_action *slot, int in_range,
+		       struct ruleset6_item *item)
+{
+	struct proto_map6_chunk *chunk = state;
+	struct ecs_world *w;
+	uint32_t who;
+	uint16_t action;
+
+	ruleset6_use(state);
+	if (rs6 == NULL || chunk == NULL || slot == NULL)
+		return -1;
+	w = rs6;
+	who = actor_body(w, slot->actor_id);
+	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0)
+		return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_ACTOR);
+	if (!in_range)
+		return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+	action = slot->action_id;
+	if (action == (uint16_t)PROTO_ACTION_DROP) {
+		uint32_t held;
+
+		if (paused || item == NULL)
+			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+		held = ecs_find(w, slot->target_id);
+		if (held == ECS_NONE || !item_kind(w, held) || !inv_has(w, who, slot->target_id))
+			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+		fill_carried(w, held, item);
+		if (ecs_inv_remove(w, who, slot->target_id) != 0)
+			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+		destroy_slot(w, held);
+		store_touch();
+		bump_agent(w, who);
+		return 0;
+	}
+	if (action == (uint16_t)PROTO_ACTION_CREATE) {
+		if (!actor_gm(w, who) || slot->target_id == 0 || slot->target_id > 0xffffffffull)
+			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+		return 0;
+	}
+	if (action == (uint16_t)PROTO_ACTION_SPAWNUNIT) {
+		uint16_t designation = 0;
+		uint64_t owner = slot->reserved1;
+
+		if (!actor_gm(w, who) || slot->target_id == 0 || slot->target_id > 2147483647ull ||
+		    owner < PROTO_AGENT_ACTOR_BASE || owner >= PROTO_PLAYER_OBJECT_BASE ||
+		    !token_designation(slot, &designation) || designation == 0)
+			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+		return 0;
+	}
+	if (action == (uint16_t)PROTO_ACTION_KICK || action == (uint16_t)PROTO_ACTION_DESTROY ||
+	    action == (uint16_t)PROTO_ACTION_DEATH || action == (uint16_t)PROTO_ACTION_SCAN ||
+	    action == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN) {
+		if (!actor_gm(w, who))
+			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+		return 0;
+	}
+	return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+}
+
+static int cell_done(struct ecs_world *w, struct proto_map6_chunk *chunk,
+		     const struct proto_action *slot, uint16_t code, uint32_t detail, int restore)
+{
+	finish_action(w, chunk, slot, code, detail);
+	return restore ? -1 : 0;
+}
+
+static int cell_drop_place(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			   const struct proto_action *slot, const struct ruleset6_item *item)
+{
+	uint16_t code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
+	uint32_t detail = 0;
+	uint32_t occ[1];
+	uint32_t spawned;
+
+	if (item == NULL || item->object_id == 0)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, 0);
+	if (!cell_enterable(w, ECS_NONE, slot->x, slot->y, &code, &detail) ||
+	    ecs_at(w, slot->x, slot->y, occ, 1) != 0)
+		return cell_done(w, chunk, slot, code, detail, 1);
+	spawned = ecs_spawn(w, item->object_id);
+	if (spawned == ECS_NONE)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0, 1);
+	place(w, spawned, slot->x, slot->y);
+	ecs_set_kind(w, spawned, item->kind);
+	if (item->name_len != 0)
+		ecs_set_name(w, spawned, item->name, item->name_len > 32 ? 32 : item->name_len);
+	ecs_set_qty(w, spawned, item->qty);
+	ecs_set_cap(w, spawned, item->cap);
+	note_spawn_id(w, item->object_id);
+	store_touch();
+	note_position(w, slot->actor_id, item->object_id, 0, 0, 0, slot->x, slot->y);
+	note_inventory(w, slot->actor_id, item->object_id, 0, item_add(w, spawned),
+		       item_add(w, spawned), "drop");
+	return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0, 0);
+}
+
+static int cell_create_place(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			     const struct proto_action *slot)
+{
+	uint16_t code;
+	uint32_t detail;
+	uint32_t kind;
+	uint64_t id;
+	uint32_t spawned;
+
+	if (!cell_enterable(w, ECS_NONE, slot->x, slot->y, &code, &detail))
+		return cell_done(w, chunk, slot, code, detail, 0);
+	kind = (uint32_t)slot->target_id;
+	id = take_id();
+	if (id == 0)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0, 0);
+	spawned = ecs_spawn(w, id);
+	if (spawned == ECS_NONE)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0, 0);
+	place(w, spawned, slot->x, slot->y);
+	ecs_set_kind(w, spawned, kind);
+	if (kind == RULESET6_KIND_DEER) {
+		ecs_set_name(w, spawned, "deer", 4);
+		ecs_set_qty(w, spawned, 5);
+		ecs_set_cap(w, spawned, 5);
+	} else if (kind == RULESET6_KIND_HALL) {
+		ecs_set_name(w, spawned, "hall", 4);
+		ecs_set_qty(w, spawned, 0);
+		ecs_set_cap(w, spawned, 100);
+		w->mask[spawned] |= ECS_INV;
+		w->inv_n[spawned] = 0;
+	} else if (kind == RULESET6_KIND_BAG) {
+		ecs_set_name(w, spawned, "bag", 3);
+		ecs_set_qty(w, spawned, 0);
+		ecs_set_cap(w, spawned, 100);
+		w->mask[spawned] |= ECS_INV;
+		w->inv_n[spawned] = 0;
+	}
+	store_touch();
+	note_created(w, slot->actor_id, id, 0, "create");
+	note_position(w, slot->actor_id, id, 0, 0, 0, slot->x, slot->y);
+	return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0, 0);
+}
+
+static int cell_bear(struct ecs_world *w, struct proto_map6_chunk *chunk,
+		     const struct proto_action *slot)
+{
+	uint32_t spawned;
+	uint16_t code;
+	uint16_t designation = 0;
+	uint32_t detail;
+	uint64_t id;
+	uint64_t actor;
+	uint64_t owner;
+
+	owner = slot->reserved1;
+	if (!token_designation(slot, &designation) || designation == 0)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, 0);
+	if (!cell_enterable(w, ECS_NONE, slot->x, slot->y, &code, &detail))
+		return cell_done(w, chunk, slot, code, detail, 0);
+	if (living_units(w, (uint32_t)slot->target_id) >= PROTO_ACTOR_CAP ||
+	    positioned_players(w) + living_units(w, 0) >= afford_actor_limit)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0, 0);
+	id = take_id();
+	if (id == 0)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0, 0);
+	actor = PROTO_UNIT_ACTOR_BASE + id;
+	spawned = ecs_spawn(w, id);
+	if (spawned == ECS_NONE)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0, 0);
+	place(w, spawned, slot->x, slot->y);
+	ecs_set_kind(w, spawned, designation);
+	w->health[spawned] = 100;
+	w->thirst[spawned] = 0;
+	w->hunger[spawned] = 0;
+	w->ident_kind[spawned] = (uint8_t)PROTO_IDENTITY_AGENT;
+	w->ident_actor[spawned] = actor;
+	w->family_id[spawned] = 0;
+	w->caste_id[spawned] = (uint32_t)slot->target_id;
+	w->owner_account[spawned] = owner;
+	w->mask[spawned] |= ECS_VITALS | ECS_IDENTITY;
+	store_touch();
+	note_life(w, (uint16_t)SIM_EVENT_BIRTH, actor, id, (uint32_t)slot->target_id, designation,
+		  slot->x, slot->y, 0, 0, "birth", 0, 0, 0);
+	return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0, 0);
+}
+
+static int cell_terrain_write(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			      const struct proto_action *slot)
+{
+	uint32_t terrain = (uint32_t)slot->target_id;
+
+	if (slot->x >= 0 && slot->y >= 0 && w->width != 0 && (uint32_t)slot->x < w->width &&
+	    (uint32_t)slot->y < w->height) {
+		uint32_t idx = (uint32_t)slot->y * w->width + (uint32_t)slot->x;
+		struct proto_map6_cell *cell = &w->cells[idx];
+
+		if (idx < w->cell_count && cell->x == slot->x && cell->y == slot->y) {
+			if (cell->terrain_id != terrain) {
+				uint32_t old_terrain = cell->terrain_id;
+
+				cell->terrain_id = terrain;
+				cell->watermark = w->sim_tick;
+				bump_world(w);
+				store_touch();
+				afford_touch();
+				note_terrain(w, slot, old_terrain, terrain);
+			}
+			return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0, 0);
+		}
+	}
+	return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0, 0);
+}
+
+static int cell_kick_one(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			 const struct proto_action *slot)
+{
+	uint32_t occ[4];
+	uint32_t n;
+	uint32_t i;
+	uint32_t found = ECS_NONE;
+
+	n = ecs_at(w, slot->x, slot->y, occ, 4);
+	for (i = 0; i < n; i++) {
+		if ((w->mask[occ[i]] & ECS_PLAYER) == 0)
+			continue;
+		if (found != ECS_NONE)
+			return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0, 0);
+		found = occ[i];
+	}
+	if (found == ECS_NONE)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0, 0);
+	finish_account(w, chunk, slot, w->account[found], (uint16_t)PROTO_RESULT_OK);
+	return 0;
+}
+
+static int cell_destroy_one(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			    const struct proto_action *slot)
+{
+	uint32_t occ[4];
+	uint32_t n;
+	uint32_t body;
+	uint64_t account = 0;
+
+	n = ecs_at(w, slot->x, slot->y, occ, 4);
+	if (n == 0)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0, 0);
+	if (n != 1)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, 0);
+	body = occ[0];
+	if (w->caste_id[body] < 1 && (w->mask[body] & ECS_PLAYER))
+		account = w->account[body];
+	destroy_tree(w, body, slot->actor_id, "destroy");
+	store_touch();
+	if (account != 0)
+		finish_account(w, chunk, slot, account, (uint16_t)PROTO_RESULT_OK);
+	else
+		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+	return 0;
+}
+
+static int cell_death_one(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			  const struct proto_action *slot)
+{
+	uint32_t occ[4];
+	uint32_t n;
+	uint32_t body;
+	uint32_t kind;
+	uint32_t corpse = 0;
+	uint64_t dying;
+	uint64_t id;
+	int deer = 0;
+
+	n = ecs_at(w, slot->x, slot->y, occ, 4);
+	if (n == 0)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NO_TARGET, 0, 0);
+	if (n != 1)
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, 0);
+	body = occ[0];
+	kind = (w->mask[body] & ECS_KIND) ? w->kind[body] : 0;
+	if (!corpse_kind(kind, &corpse, &deer))
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, 0);
+	id = w->id[body];
+	dying = 0;
+	if (mind_bound(w, body)) {
+		dying = w->ident_actor[body];
+		w->health[body] = 0;
+	}
+	note_life(w, (uint16_t)SIM_EVENT_DEATH, slot->actor_id, 0, 0, 0, slot->x, slot->y, deer, 5,
+		  "death", id, dying, corpse);
+	if (dying != 0) {
+		w->mask[body] &= ~(ECS_VITALS | ECS_IDENTITY);
+		w->ident_kind[body] = 0;
+		w->ident_singleton[body] = 0;
+		w->ident_actor[body] = 0;
+		w->caste_len[body] = 0;
+		w->family_id[body] = 0;
+		w->caste_id[body] = 0;
+		memset(w->caste[body], 0, 32);
+	}
+	ecs_set_kind(w, body, corpse);
+	if (deer) {
+		ecs_set_qty(w, body, 5);
+		ecs_set_cap(w, body, 5);
+	}
+	store_touch();
+	afford_touch();
+	return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0, 0);
+}
+
+static int cell_scan_one(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			 const struct proto_action *slot)
+{
+	uint32_t occ[ECS_MAX];
+	uint32_t n;
+	uint32_t i;
+	struct scan_w buf;
+	char line[192];
+
+	memset(&buf, 0, sizeof buf);
+	n = ecs_at(w, slot->x, slot->y, occ, ECS_MAX);
+	if (n == 0)
+		snprintf(line, sizeof line, "scan %d %d empty", (int)slot->x, (int)slot->y);
+	else
+		snprintf(line, sizeof line, "scan %d %d", (int)slot->x, (int)slot->y);
+	scan_line(&buf, line);
+	scan_cell_line(w, slot->x, slot->y, line, sizeof line);
+	scan_line(&buf, line);
+	if (n == 0) {
+		scan_finish(&buf, slot);
+		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0, 0);
+	}
+	for (i = 0; i < n; i++) {
+		scan_identity(w, occ[i], line, sizeof line);
+		scan_line(&buf, line);
+	}
+	for (i = 0; i < n; i++) {
+		scan_props(w, occ[i], line, sizeof line);
+		scan_line(&buf, line);
+		scan_pack(w, occ[i], &buf);
+	}
+	scan_finish(&buf, slot);
+	return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0, 0);
+}
+
+int ruleset6_cell_apply(void *state, const struct proto_action *slot,
+			const struct ruleset6_item *item)
+{
+	struct proto_map6_chunk *chunk = state;
+	struct ecs_world *w;
+
+	ruleset6_use(state);
+	if (rs6 == NULL || chunk == NULL || slot == NULL)
+		return 0;
+	w = rs6;
+	if (slot->action_id == (uint16_t)PROTO_ACTION_DROP)
+		return cell_drop_place(w, chunk, slot, item);
+	if (slot->action_id == (uint16_t)PROTO_ACTION_CREATE)
+		return cell_create_place(w, chunk, slot);
+	if (slot->action_id == (uint16_t)PROTO_ACTION_SPAWNUNIT)
+		return cell_bear(w, chunk, slot);
+	if (slot->action_id == (uint16_t)PROTO_ACTION_MODIFY_TERRAIN)
+		return cell_terrain_write(w, chunk, slot);
+	if (slot->action_id == (uint16_t)PROTO_ACTION_KICK)
+		return cell_kick_one(w, chunk, slot);
+	if (slot->action_id == (uint16_t)PROTO_ACTION_DESTROY)
+		return cell_destroy_one(w, chunk, slot);
+	if (slot->action_id == (uint16_t)PROTO_ACTION_DEATH)
+		return cell_death_one(w, chunk, slot);
+	if (slot->action_id == (uint16_t)PROTO_ACTION_SCAN)
+		return cell_scan_one(w, chunk, slot);
+	return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, 0);
+}
+
+int ruleset6_cell_restore(void *state, uint64_t actor_id, const struct ruleset6_item *item)
+{
+	struct ecs_world *w;
+	uint32_t who;
+	uint32_t slot;
+
+	ruleset6_use(state);
+	if (rs6 == NULL || item == NULL || item->object_id == 0)
+		return -1;
+	w = rs6;
+	who = actor_body(w, actor_id);
+	if (who == ECS_NONE)
+		return -1;
+	if (ecs_find(w, item->object_id) != ECS_NONE)
+		return -1;
+	slot = ecs_spawn(w, item->object_id);
+	if (slot == ECS_NONE)
+		return -1;
+	ecs_set_kind(w, slot, item->kind);
+	if (item->name_len != 0)
+		ecs_set_name(w, slot, item->name, item->name_len > 32 ? 32 : item->name_len);
+	ecs_set_qty(w, slot, item->qty);
+	ecs_set_cap(w, slot, item->cap);
+	if (ecs_inv_add(w, who, item->object_id) != 0) {
+		destroy_slot(w, slot);
+		return -1;
+	}
+	note_spawn_id(w, item->object_id);
+	store_touch();
+	bump_agent(w, who);
+	return 0;
+}
+
+void ruleset6_cell_deny(void *state, const struct proto_action *slot)
+{
+	struct proto_map6_chunk *chunk = state;
+
+	ruleset6_use(state);
+	if (rs6 == NULL || chunk == NULL || slot == NULL)
+		return;
+	finish_action(rs6, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+}
+
+int ruleset6_entity_ids(void *state, uint64_t *ids, uint32_t cap, uint32_t *n)
+{
+	struct ecs_world *w;
+	uint32_t i;
+
+	if (n == NULL)
+		return -1;
+	*n = 0;
+	ruleset6_use(state);
+	if (rs6 == NULL || ids == NULL)
+		return -1;
+	w = rs6;
+	if (w->n > cap)
+		return -1;
+	for (i = 0; i < w->n; i++)
+		ids[i] = w->id[w->dense[i]];
+	*n = w->n;
+	return 0;
+}
+
 void ruleset6_set_log(ruleset6_log_fn fn)
 {
 	log_fn = fn;
@@ -6053,6 +6547,15 @@ void ruleset6_set_log(ruleset6_log_fn fn)
 void ruleset6_set_trace(int on)
 {
 	trace_config = on ? 1 : 0;
+}
+
+void ruleset6_note_crossed(void *state, const struct proto_action *slot)
+{
+	ruleset6_use(state);
+	if (rs6 == NULL || slot == NULL)
+		return;
+	push_result(rs6, slot, (uint16_t)PROTO_RESULT_OK, 0);
+	note_command(rs6, slot, (uint16_t)PROTO_RESULT_OK);
 }
 
 void ruleset6_clock(uint64_t *tick, uint64_t *gen, uint64_t *world)
@@ -6539,18 +7042,18 @@ int ruleset6_test_give(uint64_t account, uint32_t kind, const char *name, uint16
 	who = player_slot(rs6, account);
 	if (who == ECS_NONE || rs6->inv_n[who] >= ECS_INV_CAP)
 		return -1;
-	id = rs6->next_id;
+	id = take_id();
+	if (id == 0)
+		return -1;
 	item = ecs_spawn(rs6, id);
 	if (item == ECS_NONE)
 		return -1;
-	rs6->next_id++;
 	ecs_set_kind(rs6, item, kind);
 	ecs_set_name(rs6, item, name, name_len);
 	ecs_set_qty(rs6, item, qty);
 	ecs_clear_pos(rs6, item);
 	if (ecs_inv_add(rs6, who, id) != 0) {
 		destroy_slot(rs6, item);
-		rs6->next_id--;
 		return -1;
 	}
 	store_touch();
@@ -6602,11 +7105,12 @@ int ruleset6_test_stock(uint64_t object_id, int count)
 		who = ecs_find(rs6, object_id);
 		if (who == ECS_NONE || rs6->inv_n[who] >= ECS_INV_CAP)
 			return -1;
-		id = rs6->next_id;
+		id = take_id();
+		if (id == 0)
+			return -1;
 		item = ecs_spawn(rs6, id);
 		if (item == ECS_NONE)
 			return -1;
-		rs6->next_id++;
 		ecs_set_kind(rs6, item, RULESET6_KIND_MEAT);
 		ecs_set_qty(rs6, item, 1);
 		ecs_clear_pos(rs6, item);
@@ -6623,11 +7127,12 @@ int ruleset6_test_unit(int32_t x, int32_t y, uint32_t caste, uint64_t *out_id)
 
 	if (rs6 == NULL || out_id == NULL || caste == 0)
 		return -1;
-	id = rs6->next_id;
+	id = take_id();
+	if (id == 0)
+		return -1;
 	slot = ecs_spawn(rs6, id);
 	if (slot == ECS_NONE)
 		return -1;
-	rs6->next_id++;
 	place(rs6, slot, x, y);
 	ecs_set_kind(rs6, slot, RULESET6_KIND_UNIT);
 	rs6->caste_id[slot] = caste;
@@ -6650,11 +7155,12 @@ int ruleset6_test_place(uint32_t kind, const char *name, uint16_t name_len, int3
 		return -1;
 	if (name_len != 0 && name == NULL)
 		return -1;
-	id = rs6->next_id;
+	id = take_id();
+	if (id == 0)
+		return -1;
 	slot = ecs_spawn(rs6, id);
 	if (slot == ECS_NONE)
 		return -1;
-	rs6->next_id++;
 	place(rs6, slot, x, y);
 	ecs_set_kind(rs6, slot, kind);
 	ecs_set_name(rs6, slot, name, name_len);

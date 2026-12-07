@@ -108,6 +108,10 @@ void ruleset6_set_log(ruleset6_log_fn fn);
 void ruleset6_set_trace(int on);
 void ruleset6_clock(uint64_t *tick, uint64_t *gen, uint64_t *world);
 void ruleset6_request_full(void);
+/* Records PROTO_RESULT_OK for a step whose body has already left
+ * this leaf. The following tick close publishes the row.
+ */
+void ruleset6_note_crossed(void *state, const struct proto_action *slot);
 
 static inline int sim_detail_is(const struct sim_event *ev, const char *word)
 {

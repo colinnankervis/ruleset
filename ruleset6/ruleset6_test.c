@@ -1563,6 +1563,193 @@ static void test_cross(const struct sim_ruleset *rs)
 	free(b);
 }
 
+/* Auth stays on the actor's world. Apply and restore run on a world
+ * that does not hold that actor. Direct apply() stays local.
+ */
+static void test_issued(const struct sim_ruleset *rs)
+{
+	unsigned char *a = NULL;
+	unsigned char *b = NULL;
+	size_t an = 0;
+	size_t bn = 0;
+	void *ia = NULL;
+	void *ib = NULL;
+	uint64_t na = 0;
+	uint64_t nb = 0;
+	uint64_t ida = 0;
+	uint64_t idb = 0;
+
+	expect(rs->generate(1, 0, NULL, NULL, NULL, NULL, NULL, &a, &an) == 0 && a != NULL,
+	       "issued gen a");
+	expect(rs->generate(2, 1, NULL, NULL, NULL, NULL, NULL, &b, &bn) == 0 && b != NULL,
+	       "issued gen b");
+	if (a == NULL || b == NULL) {
+		free(a);
+		free(b);
+		return;
+	}
+	expect(ruleset6_load_mem(a, an, &ia, &na) == 0 && ia != NULL, "issued load a");
+	expect(ruleset6_load_mem(b, bn, &ib, &nb) == 0 && ib != NULL, "issued load b");
+	free(a);
+	free(b);
+	if (ia == NULL || ib == NULL)
+		return;
+	ruleset6_use(ia);
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, "hall", 4, 1, 1, 0, 100, &ida) == 0 &&
+		       ida != 0,
+	       "place on the first world");
+	ruleset6_use(ib);
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, "hall", 4, 1, 1, 0, 100, &idb) == 0 &&
+		       idb == ida + 1,
+	       "the second world takes the next id");
+}
+
+static void test_cell(const struct sim_ruleset *rs)
+{
+	unsigned char *a = NULL;
+	unsigned char *b = NULL;
+	size_t an = 0;
+	size_t bn = 0;
+	void *ia = NULL;
+	void *ib = NULL;
+	uint64_t na = 0;
+	uint64_t nb = 0;
+	uint64_t unit = 0;
+	uint64_t ground = 0;
+	uint64_t meat = 0;
+	uint64_t hall = 0;
+	uint64_t player = 7;
+	struct proto_action slot;
+	struct ruleset6_item item;
+	struct proto_scan_text scan;
+	const struct proto_map_object *obj;
+	uint16_t code = 0;
+	uint64_t target = 1;
+	uint32_t kind = 0;
+	uint64_t actor = 0;
+	uint32_t caste = 0;
+	uint32_t inv_n = 0;
+	int32_t qty = 0;
+	int minded = 0;
+	int32_t x = 0;
+	int32_t y = 0;
+
+	expect(rs->generate(1, 0, NULL, NULL, NULL, NULL, NULL, &a, &an) == 0 && a != NULL,
+	       "cell gen a");
+	expect(rs->generate(2, 1, NULL, NULL, NULL, NULL, NULL, &b, &bn) == 0 && b != NULL,
+	       "cell gen b");
+	if (a == NULL || b == NULL) {
+		free(a);
+		free(b);
+		return;
+	}
+	expect(ruleset6_load_mem(a, an, &ia, &na) == 0 && ia != NULL, "cell load a");
+	expect(ruleset6_load_mem(b, bn, &ib, &nb) == 0 && ib != NULL && ib != ia, "cell load b");
+	if (ia == NULL || ib == NULL) {
+		free(a);
+		free(b);
+		return;
+	}
+
+	ruleset6_use(ia);
+	expect(ruleset6_test_unit(10, 10, 9, &unit) == 0 && unit != 0, "plant unit");
+	memset(&slot, 0, sizeof slot);
+	memset(&item, 0, sizeof item);
+	slot.actor_id = PROTO_UNIT_ACTOR_BASE + unit;
+	slot.action_id = (uint16_t)PROTO_ACTION_SCAN;
+	slot.x = 10;
+	slot.y = 10;
+	expect(ruleset6_cell_auth(ia, &slot, 1, &item) != 0, "unit scan auth");
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "unit scan not afforded");
+
+	expect(ruleset6_test_gm(20, 20, player) == 0, "plant cell gm");
+	expect(ruleset6_test_place(RULESET6_KIND_MEAT, "meat", 4, 21, 20, 1, 1, &ground) == 0,
+	       "place ground meat");
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = player;
+	slot.action_id = (uint16_t)PROTO_ACTION_DROP;
+	slot.target_id = ground;
+	slot.x = 21;
+	slot.y = 21;
+	expect(ruleset6_cell_auth(ia, &slot, 1, &item) != 0, "uncarried drop auth");
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "uncarried drop refused");
+	expect(ruleset6_test_at(ground, &x, &y) == 0 && x == 21 && y == 20, "meat stayed down");
+
+	ruleset6_use(ib);
+	expect(ruleset6_test_set_terrain(30, 30, PROTO_TERRAIN_PLAINS) == 0, "create plains");
+	expect(ruleset6_test_set_terrain(31, 31, PROTO_TERRAIN_PLAINS) == 0, "scan plains");
+	expect(ruleset6_test_set_terrain(40, 40, PROTO_TERRAIN_PLAINS) == 0, "drop plains");
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = player;
+	slot.action_id = (uint16_t)PROTO_ACTION_CREATE;
+	slot.target_id = RULESET6_KIND_HALL;
+	slot.x = 30;
+	slot.y = 30;
+	expect(ruleset6_cell_apply(ib, &slot, NULL) == 0, "create apply");
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "create on the other world");
+	obj = designation_at(ib, 30, 30, RULESET6_KIND_HALL);
+	expect(obj != NULL, "hall on the other world");
+
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = player;
+	slot.action_id = (uint16_t)PROTO_ACTION_MODIFY_TERRAIN;
+	slot.target_id = PROTO_TERRAIN_FOREST;
+	slot.x = 31;
+	slot.y = 31;
+	expect(ruleset6_cell_apply(ib, &slot, NULL) == 0, "terrain apply");
+	expect(ruleset6_test_last_result(&code, &target) == 0 && code == (uint16_t)PROTO_RESULT_OK,
+	       "terrain on the other world");
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = player;
+	slot.action_id = (uint16_t)PROTO_ACTION_SCAN;
+	slot.x = 31;
+	slot.y = 31;
+	expect(ruleset6_cell_apply(ib, &slot, NULL) == 0, "scan apply");
+	memset(&scan, 0, sizeof scan);
+	ruleset6_take_scan(&scan);
+	expect(scan.nbytes > 0 && scan.nbytes <= PROTO_SCAN_MAX &&
+		       strstr((char *)scan.bytes, "terrain 4 forest") != NULL,
+	       "scan names the forest");
+
+	expect(ruleset6_test_place(RULESET6_KIND_HALL, "hall", 4, 40, 40, 0, 100, &hall) == 0,
+	       "occupy the drop cell");
+	expect(ruleset6_test_at(hall, &x, &y) == 0 && x == 40 && y == 40, "hall occupies the cell");
+	ruleset6_use(ia);
+	expect(ruleset6_test_give(player, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0,
+	       "give meat");
+	memset(&slot, 0, sizeof slot);
+	memset(&item, 0, sizeof item);
+	slot.actor_id = player;
+	slot.action_id = (uint16_t)PROTO_ACTION_DROP;
+	slot.target_id = meat;
+	slot.x = 40;
+	slot.y = 40;
+	expect(ruleset6_cell_auth(ia, &slot, 1, &item) == 0 && item.object_id == meat,
+	       "drop auth removes the meat");
+	ruleset6_use(ib);
+	expect(ruleset6_cell_apply(ib, &slot, &item) == -1, "occupied drop");
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+	       "occupied drop refused");
+	ruleset6_use(ia);
+	expect(ruleset6_cell_restore(ia, player, &item) == 0, "restore meat");
+	expect(ruleset6_test_body(PROTO_PLAYER_OBJECT_BASE + player, &kind, &actor, &caste, &inv_n,
+				  &qty, &minded) == 0 &&
+		       inv_n == 1,
+	       "meat is back in the pack");
+	expect(ruleset6_test_body(meat, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       kind == RULESET6_KIND_MEAT,
+	       "restored meat still exists");
+	expect(ruleset6_test_at(meat, &x, &y) != 0, "restored meat has no cell");
+	free(a);
+	free(b);
+}
+
 static void test_generate(const struct sim_ruleset *rs)
 {
 	unsigned char *a = NULL;
@@ -1806,6 +1993,8 @@ int main(void)
 	free(image);
 	test_generate(rs);
 	test_cross(rs);
+	test_issued(rs);
+	test_cell(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d failed\n", fails);
 		return 1;
