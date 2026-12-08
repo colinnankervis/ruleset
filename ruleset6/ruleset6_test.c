@@ -37,6 +37,12 @@ int ruleset6_test_events_clear(void);
 int ruleset6_test_event_n(uint32_t *out);
 int ruleset6_test_event(uint32_t index, struct sim_event *out);
 int ruleset6_test_last_result(uint16_t *code, uint64_t *target);
+int ruleset6_test_result(uint32_t index, uint16_t *action, uint16_t *code, uint64_t *target);
+int ruleset6_test_held(uint64_t object_id, uint32_t index, uint64_t *out_id);
+int ruleset6_test_account(uint64_t object_id, uint64_t *out);
+int ruleset6_test_tuck(uint64_t holder_id, uint32_t kind, const char *name, uint16_t name_len,
+		       int32_t qty, uint64_t *out_id);
+int ruleset6_test_move_into(uint64_t holder_id, uint64_t object_id);
 
 static int fails;
 
@@ -1706,6 +1712,7 @@ static void test_cross(const struct sim_ruleset *rs)
 	       "body kept");
 	ruleset6_use(ia);
 	expect(ruleset6_test_at(id, &x, &y) != 0, "still gone from a");
+	ruleset6_body_release(&body);
 	ruleset6_use(ib);
 	expect(ruleset6_test_set_agent_version(id, 15) == 0, "store 15");
 	memset(&body, 0, sizeof body);
@@ -1741,6 +1748,7 @@ static void test_cross(const struct sim_ruleset *rs)
 		expect(ruleset6_test_agent_version(id, &agent) == 0 && agent == 16,
 		       "destination installs 16");
 	}
+	ruleset6_body_release(&body);
 	expect(ruleset6_test_set_empty_pack(id) == 0, "empty pack on the landed unit");
 	memset(&body, 0, sizeof body);
 	expect(ruleset6_detach(ib, id, &body) == 0 && body.has_inv == 1 && body.inv_n == 0,
@@ -1752,6 +1760,7 @@ static void test_cross(const struct sim_ruleset *rs)
 		expect(ruleset6_test_has_pack(id, &n) == 0 && n == 0,
 		       "destination keeps the empty pack");
 	}
+	ruleset6_body_release(&body);
 	free(a);
 	free(b);
 }
@@ -1813,7 +1822,7 @@ static void test_cell(const struct sim_ruleset *rs)
 	uint64_t hall = 0;
 	uint64_t player = 7;
 	struct proto_action slot;
-	struct ruleset6_item item;
+	struct ruleset6_body item;
 	struct proto_scan_text scan;
 	const struct proto_map_object *obj;
 	uint16_t code = 0;
@@ -1939,6 +1948,398 @@ static void test_cell(const struct sim_ruleset *rs)
 		       kind == RULESET6_KIND_MEAT,
 	       "restored meat still exists");
 	expect(ruleset6_test_at(meat, &x, &y) != 0, "restored meat has no cell");
+	ruleset6_body_release(&item);
+	free(a);
+	free(b);
+}
+
+static uint64_t player_object(uint64_t account)
+{
+	return PROTO_PLAYER_OBJECT_BASE + account;
+}
+
+static int body_missing(uint64_t id)
+{
+	uint32_t kind = 0;
+	uint32_t caste = 0;
+	uint32_t inv_n = 0;
+	uint64_t actor = 0;
+	int32_t qty = 0;
+	int minded = 0;
+
+	return ruleset6_test_body(id, &kind, &actor, &caste, &inv_n, &qty, &minded) != 0;
+}
+
+static int pack_has(uint64_t holder, uint64_t id)
+{
+	uint32_t n = 0;
+	uint32_t i;
+
+	if (ruleset6_test_has_pack(holder, &n) != 0)
+		return 0;
+	for (i = 0; i < n; i++) {
+		uint64_t got = 0;
+
+		if (ruleset6_test_held(holder, i, &got) == 0 && got == id)
+			return 1;
+	}
+	return 0;
+}
+
+static int destroy_accounts(uint32_t begin, uint32_t n, const uint64_t *want)
+{
+	uint8_t seen[8];
+	uint32_t i;
+
+	if (n > 8)
+		return 0;
+	memset(seen, 0, sizeof seen);
+	for (i = 0; i < n; i++) {
+		uint16_t action = 0;
+		uint16_t code = 0;
+		uint64_t target = 0;
+		uint32_t k;
+		int hit = 0;
+
+		if (ruleset6_test_result(begin + i, &action, &code, &target) != 0)
+			return 0;
+		if (action != (uint16_t)PROTO_ACTION_DESTROY || code != (uint16_t)PROTO_RESULT_OK)
+			return 0;
+		for (k = 0; k < n; k++) {
+			if (seen[k] || want[k] != target)
+				continue;
+			seen[k] = 1;
+			hit = 1;
+			break;
+		}
+		if (!hit)
+			return 0;
+	}
+	return 1;
+}
+
+static int load_two(const struct sim_ruleset *rs, uint64_t seed_a, uint32_t leaf_a, uint64_t seed_b,
+		    uint32_t leaf_b, unsigned char **a, unsigned char **b, void **ia, void **ib)
+{
+	size_t an = 0;
+	size_t bn = 0;
+	uint64_t na = 0;
+	uint64_t nb = 0;
+
+	*a = NULL;
+	*b = NULL;
+	*ia = NULL;
+	*ib = NULL;
+	if (rs->generate(seed_a, leaf_a, NULL, NULL, NULL, NULL, NULL, a, &an) != 0 || *a == NULL)
+		return -1;
+	if (rs->generate(seed_b, leaf_b, NULL, NULL, NULL, NULL, NULL, b, &bn) != 0 || *b == NULL)
+		return -1;
+	if (ruleset6_load_mem(*a, an, ia, &na) != 0 || *ia == NULL)
+		return -1;
+	if (ruleset6_load_mem(*b, bn, ib, &nb) != 0 || *ib == NULL)
+		return -1;
+	return 0;
+}
+
+/* Detach and attach keep the pack closure. A neighbor verb uses that
+ * same record. A destroy closes every player login in the pack.
+ */
+static void test_carry(const struct sim_ruleset *rs)
+{
+	unsigned char *a = NULL;
+	unsigned char *b = NULL;
+	void *ia = NULL;
+	void *ib = NULL;
+	struct ruleset6_body body;
+	struct proto_action slot;
+	uint64_t walker;
+	uint64_t meat = 0;
+	uint64_t outer = 0;
+	uint64_t inner = 0;
+	uint64_t passenger;
+	uint64_t got = 0;
+	uint32_t kind = 0;
+	uint32_t caste = 0;
+	uint32_t inv_n = 0;
+	uint64_t actor = 0;
+	int32_t qty = 0;
+	int minded = 0;
+	int32_t x = 0;
+	int32_t y = 0;
+	uint32_t n = 0;
+
+	memset(&body, 0, sizeof body);
+	expect(load_two(rs, 3, 0, 4, 1, &a, &b, &ia, &ib) == 0, "carry load");
+	if (ia == NULL || ib == NULL) {
+		ruleset6_body_release(&body);
+		free(a);
+		free(b);
+		return;
+	}
+
+	walker = player_object(42);
+	ruleset6_use(ia);
+	expect(ruleset6_test_gm(10, 10, 42) == 0, "plant the meat walker");
+	expect(ruleset6_test_give(42, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0 && meat != 0,
+	       "give the walker meat");
+	expect(ruleset6_detach(ia, walker, &body) == 0 && body.object_id == walker && body.inv_n == 1,
+	       "detach the walker and his meat");
+	ruleset6_use(ib);
+	expect(ruleset6_test_set_terrain(20, 21, PROTO_TERRAIN_PLAINS) == 0, "meat dest plains");
+	expect(ruleset6_attach(ib, &body, 20, 21) == 0, "attach the walker");
+	expect(ruleset6_test_held(walker, 0, &got) == 0 && got == meat, "the meat is his only entry");
+	expect(ruleset6_test_has_pack(walker, &n) == 0 && n == 1, "one pack entry");
+	expect(ruleset6_test_at(meat, &x, &y) != 0, "the meat has no cell");
+	ruleset6_use(ia);
+	expect(body_missing(walker) && body_missing(meat), "neither id remains on the source");
+	ruleset6_body_release(&body);
+
+	walker = player_object(45);
+	ruleset6_use(ia);
+	expect(ruleset6_test_gm(12, 10, 45) == 0, "plant the nested walker");
+	expect(ruleset6_test_tuck(walker, RULESET6_KIND_BAG, "bag", 3, 0, &outer) == 0 && outer != 0,
+	       "tuck the outer bag");
+	expect(ruleset6_test_tuck(outer, RULESET6_KIND_BAG, "bag", 3, 0, &inner) == 0 && inner != 0,
+	       "tuck the inner bag");
+	expect(ruleset6_test_tuck(inner, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0 && meat != 0,
+	       "tuck the innermost meat");
+	memset(&body, 0, sizeof body);
+	expect(ruleset6_detach(ia, walker, &body) == 0, "detach the nested bags");
+	ruleset6_use(ib);
+	expect(ruleset6_test_set_terrain(22, 21, PROTO_TERRAIN_PLAINS) == 0, "nested dest plains");
+	expect(ruleset6_attach(ib, &body, 22, 21) == 0, "attach the nested bags");
+	expect(ruleset6_test_has_pack(walker, &n) == 0 && n == 1, "outer bag is the only entry");
+	expect(ruleset6_test_held(walker, 0, &got) == 0 && got == outer, "the walker holds the outer bag");
+	expect(ruleset6_test_has_pack(outer, &n) == 0 && n == 1, "the outer bag holds one id");
+	expect(ruleset6_test_held(outer, 0, &got) == 0 && got == inner, "that id is the inner bag");
+	expect(ruleset6_test_has_pack(inner, &n) == 0 && n == 1, "the inner bag holds one id");
+	expect(ruleset6_test_held(inner, 0, &got) == 0 && got == meat, "that id is the meat");
+	ruleset6_body_release(&body);
+
+	walker = player_object(46);
+	passenger = player_object(47);
+	ruleset6_use(ia);
+	expect(ruleset6_test_gm(14, 10, 46) == 0, "plant the carrier");
+	expect(ruleset6_test_gm(15, 10, 47) == 0, "plant the passenger");
+	expect(ruleset6_test_give(47, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0, "give the passenger meat");
+	expect(ruleset6_test_move_into(walker, passenger) == 0, "the carrier picks up the passenger");
+	memset(&body, 0, sizeof body);
+	expect(ruleset6_detach(ia, walker, &body) == 0, "detach the carrier");
+	ruleset6_use(ib);
+	expect(ruleset6_test_set_terrain(24, 21, PROTO_TERRAIN_PLAINS) == 0, "carrier dest plains");
+	expect(ruleset6_test_set_terrain(25, 21, PROTO_TERRAIN_PLAINS) == 0, "drop cell plains");
+	expect(ruleset6_attach(ib, &body, 24, 21) == 0, "attach the carrier");
+	expect(ruleset6_test_at(passenger, &x, &y) != 0, "the passenger has no cell");
+	expect(ruleset6_test_body(passenger, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       actor == 47 && minded == 1,
+	       "the passenger keeps his actor and mind");
+	expect(ruleset6_test_held(passenger, 0, &got) == 0 && got == meat, "the passenger still holds the meat");
+	close_empty(rs, ib);
+	post_action(rs, ib, 46, (uint16_t)PROTO_ACTION_DROP, 25, 21, passenger);
+	{
+		uint16_t code = 0;
+		uint64_t target = 0;
+
+		expect(ruleset6_test_last_result(&code, &target) == 0 &&
+			       code == (uint16_t)PROTO_RESULT_OK,
+		       "dropping the passenger succeeds");
+	}
+	expect(ruleset6_test_at(passenger, &x, &y) == 0 && x == 25 && y == 21,
+	       "the passenger has a cell");
+	expect(ruleset6_test_held(passenger, 0, &got) == 0 && got == meat,
+	       "the meat is still his after the drop");
+	ruleset6_body_release(&body);
+
+	/* Neighbor verbs. Account 60 stays on the source. */
+	{
+		struct ruleset6_body item;
+		uint64_t actor60 = player_object(60);
+		uint64_t who = player_object(61);
+		uint64_t bag = 0;
+		uint64_t hall = 0;
+		uint64_t acct = 0;
+		int32_t cell_x = 0;
+		int32_t cell_y = 0;
+		int32_t undo_qty = -1;
+		uint64_t holder = 0;
+		uint16_t code = 0;
+
+		memset(&item, 0, sizeof item);
+		ruleset6_use(ia);
+		expect(ruleset6_test_gm(8, 8, 60) == 0, "plant the neighbor actor");
+		ruleset6_use(ib);
+		expect(ruleset6_test_set_terrain(12, 12, PROTO_TERRAIN_PLAINS) == 0, "pickup plains");
+		expect(ruleset6_test_gm(12, 12, 61) == 0, "plant the foreign player");
+		expect(ruleset6_test_give(61, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0,
+		       "give the foreign player meat");
+		memset(&slot, 0, sizeof slot);
+		slot.actor_id = 60;
+		slot.action_id = (uint16_t)PROTO_ACTION_PICKUP;
+		slot.target_id = who;
+		ruleset6_use(ia);
+		expect(ruleset6_entity_auth(ia, &slot, 1, &item) == 0, "pickup auth");
+		ruleset6_use(ib);
+		expect(ruleset6_entity_apply(ib, &slot, &item, &cell_x, &cell_y, &undo_qty, &holder,
+					     &code) == 0,
+		       "pickup apply");
+		ruleset6_use(ia);
+		expect(ruleset6_entity_finish(ia, &slot, &item) == 0, "pickup finish");
+		expect(ruleset6_test_at(who, &x, &y) != 0, "the picked-up player has no cell");
+		expect(ruleset6_test_body(who, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+			       actor == 61 && minded == 1,
+		       "pickup keeps the actor and the mind");
+		expect(ruleset6_test_account(who, &acct) == 0 && acct == 61, "pickup keeps the account");
+		expect(ruleset6_test_held(who, 0, &got) == 0 && got == meat, "pickup keeps his meat");
+		expect(pack_has(actor60, who), "he is in the actor pack");
+		ruleset6_use(ib);
+		expect(body_missing(who) && body_missing(meat), "pickup removed him from the other world");
+		ruleset6_body_release(&item);
+
+		memset(&item, 0, sizeof item);
+		ruleset6_use(ia);
+		expect(ruleset6_test_tuck(actor60, RULESET6_KIND_BAG, "bag", 3, 0, &bag) == 0, "tuck a bag");
+		expect(ruleset6_test_tuck(bag, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0,
+		       "tuck meat into the bag");
+		memset(&slot, 0, sizeof slot);
+		slot.actor_id = 60;
+		slot.action_id = (uint16_t)PROTO_ACTION_DROP;
+		slot.target_id = bag;
+		slot.x = 40;
+		slot.y = 40;
+		expect(ruleset6_cell_auth(ia, &slot, 1, &item) == 0 && item.object_id == bag,
+		       "neighbor drop auth");
+		ruleset6_use(ib);
+		expect(ruleset6_test_set_terrain(40, 40, PROTO_TERRAIN_PLAINS) == 0, "drop plains");
+		expect(ruleset6_cell_apply(ib, &slot, &item) == 0, "neighbor drop apply");
+		expect(ruleset6_test_at(bag, &x, &y) == 0 && x == 40 && y == 40, "the bag is on that cell");
+		expect(ruleset6_test_held(bag, 0, &got) == 0 && got == meat, "the bag still holds the meat");
+		ruleset6_body_release(&item);
+
+		memset(&item, 0, sizeof item);
+		ruleset6_use(ia);
+		expect(ruleset6_test_tuck(actor60, RULESET6_KIND_BAG, "bag", 3, 0, &bag) == 0,
+		       "tuck a second bag");
+		expect(ruleset6_test_tuck(bag, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0,
+		       "tuck meat into the second bag");
+		memset(&slot, 0, sizeof slot);
+		slot.actor_id = 60;
+		slot.action_id = (uint16_t)PROTO_ACTION_DROP;
+		slot.target_id = bag;
+		slot.x = 41;
+		slot.y = 41;
+		expect(ruleset6_cell_auth(ia, &slot, 1, &item) == 0, "refused drop auth");
+		ruleset6_use(ib);
+		expect(ruleset6_test_set_terrain(41, 41, PROTO_TERRAIN_PLAINS) == 0, "occupied plains");
+		expect(ruleset6_test_place(RULESET6_KIND_HALL, "hall", 4, 41, 41, 0, 100, &hall) == 0,
+		       "occupy the drop cell");
+		expect(ruleset6_cell_apply(ib, &slot, &item) == -1, "occupied neighbor drop");
+		ruleset6_use(ia);
+		expect(ruleset6_cell_restore(ia, 60, &item) == 0, "restore the bag");
+		expect(pack_has(actor60, bag), "the bag is back in the pack");
+		expect(ruleset6_test_held(bag, 0, &got) == 0 && got == meat, "the restored bag holds the meat");
+		ruleset6_body_release(&item);
+
+		memset(&item, 0, sizeof item);
+		ruleset6_use(ib);
+		expect(ruleset6_test_set_terrain(42, 42, PROTO_TERRAIN_PLAINS) == 0, "hall plains");
+		expect(ruleset6_test_place(RULESET6_KIND_HALL, "hall", 4, 42, 42, 0, 100, &hall) == 0,
+		       "place the deposit hall");
+		ruleset6_use(ia);
+		expect(ruleset6_test_tuck(actor60, RULESET6_KIND_BAG, "bag", 3, 0, &bag) == 0,
+		       "tuck the deposit bag");
+		expect(ruleset6_test_tuck(bag, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0,
+		       "tuck meat into the deposit bag");
+		memset(&slot, 0, sizeof slot);
+		slot.actor_id = 60;
+		slot.action_id = (uint16_t)PROTO_ACTION_DEPOSIT;
+		slot.target_id = bag;
+		expect(ruleset6_entity_auth(ia, &slot, 1, &item) == 0, "deposit auth");
+		holder = hall;
+		ruleset6_use(ib);
+		expect(ruleset6_entity_apply(ib, &slot, &item, &cell_x, &cell_y, &undo_qty, &holder,
+					     &code) == 0,
+		       "deposit apply");
+		ruleset6_use(ia);
+		expect(ruleset6_entity_finish(ia, &slot, &item) == 0, "deposit finish");
+		ruleset6_use(ib);
+		expect(ruleset6_test_held(hall, 0, &got) == 0 && got == bag, "the hall holds the bag");
+		expect(ruleset6_test_held(bag, 0, &got) == 0 && got == meat, "the deposited bag holds the meat");
+		ruleset6_body_release(&item);
+	}
+
+	ruleset6_body_release(&body);
+	free(a);
+	free(b);
+
+	a = NULL;
+	b = NULL;
+	ia = NULL;
+	ib = NULL;
+	expect(load_two(rs, 5, 0, 6, 1, &a, &b, &ia, &ib) == 0, "destroy load");
+	if (ia == NULL) {
+		free(a);
+		free(b);
+		return;
+	}
+	ruleset6_use(ia);
+	expect(ruleset6_test_gm(2, 2, 42) == 0, "plant the destroying game master");
+	{
+		uint64_t bag = 0;
+		uint64_t login = player_object(8);
+		uint64_t unit = 0;
+		uint64_t carrier = player_object(9);
+		uint64_t packed = player_object(10);
+		uint64_t first = player_object(11);
+		uint64_t second = player_object(12);
+		uint32_t before = 0;
+		uint32_t after = 0;
+		uint64_t want_one[1];
+		uint64_t want_three[3];
+
+		expect(ruleset6_test_place(RULESET6_KIND_BAG, "bag", 3, 20, 20, 0, 100, &bag) == 0,
+		       "place a bag");
+		expect(ruleset6_test_gm(22, 22, 8) == 0, "plant the bagged login");
+		expect(ruleset6_test_move_into(bag, login) == 0, "move the login into the bag");
+		expect(ruleset6_test_result_n(&before) == 0, "count before the bag destroy");
+		post_cell(rs, ia, 42, (uint16_t)PROTO_ACTION_DESTROY, 20, 20);
+		expect(ruleset6_test_result_n(&after) == 0 && after == before + 1u,
+		       "the bag destroy kicks one login");
+		want_one[0] = 8;
+		expect(destroy_accounts(before, 1, want_one), "that kick names account 8");
+		expect(body_missing(bag) && body_missing(login), "the bag and the login are gone");
+
+		expect(ruleset6_test_gm(30, 30, 9) == 0, "plant the unit carrier");
+		expect(ruleset6_test_unit(31, 31, 3, &unit) == 0 && unit != 0, "plant a unit");
+		expect(ruleset6_test_move_into(carrier, unit) == 0, "move the unit into the pack");
+		expect(ruleset6_test_result_n(&before) == 0, "count before the unit destroy");
+		post_cell(rs, ia, 42, (uint16_t)PROTO_ACTION_DESTROY, 30, 30);
+		expect(ruleset6_test_result_n(&after) == 0 && after == before + 1u,
+		       "a carried unit adds no kick");
+		want_one[0] = 9;
+		expect(destroy_accounts(before, 1, want_one), "only the carrier account is kicked");
+		expect(body_missing(carrier) && body_missing(unit), "the carrier and the unit are gone");
+
+		expect(ruleset6_test_gm(40, 40, 10) == 0, "plant the packed login");
+		expect(ruleset6_test_tuck(packed, RULESET6_KIND_MEAT, "meat", 4, 1, &meat) == 0,
+		       "tuck meat into the packed login");
+		expect(ruleset6_test_tuck(packed, RULESET6_KIND_BAG, "bag", 3, 0, &bag) == 0,
+		       "tuck a bag into the packed login");
+		expect(ruleset6_test_gm(42, 40, 11) == 0, "plant the first carried login");
+		expect(ruleset6_test_gm(44, 40, 12) == 0, "plant the second carried login");
+		expect(ruleset6_test_move_into(packed, first) == 0, "move the first login in");
+		expect(ruleset6_test_move_into(packed, second) == 0, "move the second login in");
+		expect(ruleset6_test_result_n(&before) == 0, "count before the pack destroy");
+		post_cell(rs, ia, 42, (uint16_t)PROTO_ACTION_DESTROY, 40, 40);
+		expect(ruleset6_test_result_n(&after) == 0 && after == before + 3u,
+		       "three logins are kicked");
+		want_three[0] = 10;
+		want_three[1] = 11;
+		want_three[2] = 12;
+		expect(destroy_accounts(before, 3, want_three), "the kicks name the three accounts");
+		expect(body_missing(packed) && body_missing(meat) && body_missing(bag) &&
+			       body_missing(first) && body_missing(second),
+		       "the pack destroy removes all five");
+	}
 	free(a);
 	free(b);
 }
@@ -2227,6 +2628,7 @@ int main(void)
 	test_cross(rs);
 	test_issued(rs);
 	test_cell(rs);
+	test_carry(rs);
 	test_face(rs);
 	if (fails != 0) {
 		fprintf(stderr, "%d failed\n", fails);
