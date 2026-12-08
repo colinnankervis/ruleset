@@ -214,6 +214,9 @@ void ruleset6_use(void *state)
 static void note_destroyed(struct ecs_world *w, uint64_t actor, uint64_t entity, uint64_t other,
 			   const char *why);
 static void note_gm_destroyed(struct ecs_world *w, uint32_t slot, uint64_t actor);
+static void finish_account(struct ecs_world *w, struct proto_map6_chunk *chunk,
+			   const struct proto_action *slot, uint64_t account, uint16_t code);
+static void project(struct ecs_world *w, struct proto_map6_chunk *chunk);
 static int item_kind(const struct ecs_world *w, uint32_t slot);
 static uint32_t player_slot(const struct ecs_world *w, uint64_t actor);
 static int unit_body(const struct ecs_world *w, uint32_t slot);
@@ -309,15 +312,21 @@ static void unlink_held(struct ecs_world *w, uint64_t object_id)
 	}
 }
 
-static void destroy_tree(struct ecs_world *w, uint32_t slot, uint64_t actor, const char *why)
+/* How many player logins were closed. Contents go first, so a carried
+ * login is kicked before the body on the cell. A null chunk records
+ * nothing: harvest and reap pass that. A unit keeps its socket.
+ */
+static uint32_t destroy_tree(struct ecs_world *w, uint32_t slot, uint64_t actor, const char *why,
+			     struct proto_map6_chunk *chunk, const struct proto_action *cmd)
 {
 	uint64_t held[ECS_INV_CAP];
 	uint64_t id;
 	uint32_t n;
 	uint32_t i;
+	uint32_t kicks = 0;
 
 	if (slot >= ECS_MAX || w->sparse[slot] == ECS_NONE)
-		return;
+		return 0;
 	n = w->inv_n[slot];
 	if (n > ECS_INV_CAP)
 		n = ECS_INV_CAP;
@@ -327,10 +336,10 @@ static void destroy_tree(struct ecs_world *w, uint32_t slot, uint64_t actor, con
 		uint32_t item = ecs_find(w, held[i]);
 
 		if (item != ECS_NONE)
-			destroy_tree(w, item, actor, why);
+			kicks += destroy_tree(w, item, actor, why, chunk, cmd);
 	}
 	if (w->sparse[slot] == ECS_NONE)
-		return;
+		return kicks;
 	id = w->id[slot];
 	/* Harvest names the harvester's body and the corpse as target.
 	 * A game-master destroy names the GM body and this object as target.
@@ -343,8 +352,14 @@ static void destroy_tree(struct ecs_world *w, uint32_t slot, uint64_t actor, con
 
 		note_destroyed(w, actor, self, id, why);
 	}
+	if (why != NULL && strcmp(why, "destroy") == 0 && chunk != NULL && cmd != NULL &&
+	    (w->mask[slot] & ECS_PLAYER) != 0 && w->caste_id[slot] < 1 && w->account[slot] != 0) {
+		finish_account(w, chunk, cmd, w->account[slot], (uint16_t)PROTO_RESULT_OK);
+		kicks++;
+	}
 	unlink_held(w, id);
 	destroy_slot(w, slot);
+	return kicks;
 }
 
 /* Read the one store. A missing path, a short file, and a file
@@ -3188,7 +3203,7 @@ static void harvest_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	note_flow(w, slot->actor_id, w->id[deer], w->id[who], RULESET6_KIND_MEAT, 1, 1, old_qty,
 		  w->qty[deer], "harvest");
 	if (w->qty[deer] == 0)
-		destroy_tree(w, deer, slot->actor_id, "harvest");
+		destroy_tree(w, deer, slot->actor_id, "harvest", NULL, NULL);
 	finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 }
 
@@ -3858,7 +3873,7 @@ static void destroy_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	uint32_t occ[4];
 	uint32_t n;
 	uint32_t body;
-	uint64_t account = 0;
+	uint32_t kicks;
 
 	who = player_slot(w, slot->actor_id);
 	if (who == ECS_NONE || (w->mask[who] & ECS_POS) == 0) {
@@ -3880,16 +3895,15 @@ static void destroy_action(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	}
 	body = occ[0];
 	/* A unit keeps its caste row and its socket. Only a player
-	 * login is closed from this result.
+	 * login is closed, including one carried in the pack. The
+	 * tree writes those rows. Zero logins still need one OK.
 	 */
-	if (w->caste_id[body] < 1 && (w->mask[body] & ECS_PLAYER))
-		account = w->account[body];
-	destroy_tree(w, body, slot->actor_id, "destroy");
+	kicks = destroy_tree(w, body, slot->actor_id, "destroy", chunk, slot);
 	store_touch();
-	if (account != 0)
-		finish_account(w, chunk, slot, account, (uint16_t)PROTO_RESULT_OK);
-	else
+	if (kicks == 0)
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+	else
+		project(w, chunk);
 }
 
 /* Last two resume-token bytes, little-endian. Length 2 is only
@@ -6257,17 +6271,414 @@ static void note_spawn_id(struct ecs_world *w, uint64_t id)
 	note_issued(id);
 }
 
-static void destroy_spawned(struct ecs_world *w, uint32_t body, const uint32_t *items,
-			    uint32_t nitem)
+void ruleset6_body_release(struct ruleset6_body *body)
+{
+	if (body == NULL)
+		return;
+	free(body->node);
+	body->node = NULL;
+	body->node_n = 0;
+}
+
+static void read_node(const struct ecs_world *w, uint32_t slot, struct ruleset6_node *n)
+{
+	memset(n, 0, sizeof *n);
+	n->object_id = w->id[slot];
+	if (w->mask[slot] & ECS_KIND)
+		n->kind = w->kind[slot];
+	if (w->mask[slot] & ECS_NAME)
+		copy_text(n->name, &n->name_len, w->name[slot], w->name_len[slot]);
+	if (w->mask[slot] & ECS_QTY) {
+		n->has_qty = 1;
+		n->qty = w->qty[slot];
+	}
+	if (w->mask[slot] & ECS_CAP) {
+		n->has_cap = 1;
+		n->cap = w->capv[slot];
+	}
+	if (w->mask[slot] & ECS_PLAYER)
+		n->account = w->account[slot];
+	n->actor_id = w->ident_actor[slot];
+	n->caste_id = w->caste_id[slot];
+	n->gm = w->gm[slot];
+	n->health = w->health[slot];
+	n->thirst = w->thirst[slot];
+	n->hunger = w->hunger[slot];
+	n->ident_kind = w->ident_kind[slot];
+	n->ident_singleton = w->ident_singleton[slot];
+	if ((w->mask[slot] & ECS_IDENTITY) != 0 && w->caste_len[slot] != 0)
+		copy_text(n->caste, &n->caste_len, w->caste[slot], w->caste_len[slot]);
+	n->agent_version = w->agent_version[slot];
+	n->has_inv = (w->mask[slot] & ECS_INV) != 0;
+}
+
+static void node_onto_body(const struct ruleset6_node *n, struct ruleset6_body *b)
+{
+	b->object_id = n->object_id;
+	b->account = n->account;
+	b->actor_id = n->actor_id;
+	b->kind = n->kind;
+	b->caste_id = n->caste_id;
+	b->gm = n->gm;
+	b->health = n->health;
+	b->thirst = n->thirst;
+	b->hunger = n->hunger;
+	b->ident_kind = n->ident_kind;
+	b->ident_singleton = n->ident_singleton;
+	b->has_inv = n->has_inv;
+	b->has_qty = n->has_qty;
+	b->has_cap = n->has_cap;
+	b->name_len = n->name_len;
+	b->caste_len = n->caste_len;
+	memcpy(b->name, n->name, sizeof b->name);
+	memcpy(b->caste, n->caste, sizeof b->caste);
+	b->qty = n->qty;
+	b->cap = n->cap;
+	b->agent_version = n->agent_version;
+}
+
+static int seen_has(const uint64_t *seen, uint32_t n, uint64_t id)
 {
 	uint32_t i;
 
-	for (i = 0; i < nitem; i++) {
-		if (items[i] != ECS_NONE)
-			ecs_destroy(w, items[i]);
+	for (i = 0; i < n; i++) {
+		if (seen[i] == id)
+			return 1;
 	}
-	if (body != ECS_NONE)
-		ecs_destroy(w, body);
+	return 0;
+}
+
+struct copy_job {
+	uint32_t parent;
+	uint32_t slot;
+};
+
+/* 0 when the pack was queued. -1 when the closure cannot grow. */
+static int enqueue_children(const struct ecs_world *w, uint32_t slot, uint32_t parent,
+			    struct copy_job *q, uint32_t *qt, uint32_t qh, uint32_t node_n,
+			    uint64_t *seen, uint32_t *seen_n)
+{
+	uint64_t held[8];
+	uint64_t self;
+	uint32_t n;
+	uint32_t i;
+
+	if ((w->mask[slot] & ECS_INV) == 0)
+		return 0;
+	self = w->id[slot];
+	n = w->inv_n[slot];
+	if (n > 8)
+		n = 8;
+	for (i = 0; i < n; i++)
+		held[i] = w->inv[slot][i];
+	for (i = 0; i < n; i++) {
+		uint32_t found;
+
+		if (held[i] == 0 || held[i] == self || seen_has(seen, *seen_n, held[i]))
+			continue;
+		found = ecs_find(w, held[i]);
+		if (found == ECS_NONE || found == slot)
+			continue;
+		if (node_n + (*qt - qh) >= ECS_MAX || *seen_n >= ECS_MAX)
+			return -1;
+		seen[(*seen_n)++] = held[i];
+		q[*qt].parent = parent;
+		q[*qt].slot = found;
+		(*qt)++;
+	}
+	return 0;
+}
+
+/* Fills out from slot and every pack id reachable from it. An id
+ * already taken is not followed, and the later parent does not list
+ * it. Failure frees the pool and leaves the world unchanged.
+ */
+static int copy_closure(const struct ecs_world *w, uint32_t slot, struct ruleset6_body *out)
+{
+	struct copy_job q[ECS_MAX];
+	uint64_t seen[ECS_MAX];
+	struct ruleset6_node root;
+	uint32_t qh = 0;
+	uint32_t qt = 0;
+	uint32_t seen_n = 0;
+
+	if (out == NULL || slot >= ECS_MAX)
+		return -1;
+	ruleset6_body_release(out);
+	memset(out, 0, sizeof *out);
+	read_node(w, slot, &root);
+	node_onto_body(&root, out);
+	if (seen_n >= ECS_MAX) {
+		ruleset6_body_release(out);
+		memset(out, 0, sizeof *out);
+		return -1;
+	}
+	seen[seen_n++] = out->object_id;
+	if (enqueue_children(w, slot, UINT32_MAX, q, &qt, qh, 0, seen, &seen_n) != 0) {
+		ruleset6_body_release(out);
+		memset(out, 0, sizeof *out);
+		return -1;
+	}
+	while (qh < qt) {
+		struct copy_job job = q[qh++];
+		struct ruleset6_node *grown;
+		uint32_t index;
+
+		if (out->node_n >= ECS_MAX) {
+			ruleset6_body_release(out);
+			memset(out, 0, sizeof *out);
+			return -1;
+		}
+		grown = realloc(out->node, (size_t)(out->node_n + 1u) * sizeof *grown);
+		if (grown == NULL) {
+			ruleset6_body_release(out);
+			memset(out, 0, sizeof *out);
+			return -1;
+		}
+		out->node = grown;
+		index = out->node_n;
+		read_node(w, job.slot, &out->node[index]);
+		out->node_n++;
+		if (job.parent == UINT32_MAX) {
+			if (out->inv_n >= 8) {
+				ruleset6_body_release(out);
+				memset(out, 0, sizeof *out);
+				return -1;
+			}
+			out->child[out->inv_n++] = index;
+		} else {
+			struct ruleset6_node *parent = &out->node[job.parent];
+
+			if (parent->child_n >= 8) {
+				ruleset6_body_release(out);
+				memset(out, 0, sizeof *out);
+				return -1;
+			}
+			parent->child[parent->child_n++] = index;
+		}
+		if (enqueue_children(w, job.slot, index, q, &qt, qh, out->node_n, seen,
+				     &seen_n) != 0) {
+			ruleset6_body_release(out);
+			memset(out, 0, sizeof *out);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static void discard_ids(struct ecs_world *w, const struct ruleset6_body *body)
+{
+	uint32_t i;
+
+	if (body == NULL)
+		return;
+	if (body->node != NULL) {
+		for (i = body->node_n; i > 0; i--) {
+			uint32_t slot = ecs_find(w, body->node[i - 1u].object_id);
+
+			if (slot != ECS_NONE)
+				destroy_slot(w, slot);
+		}
+	}
+	if (body->object_id != 0) {
+		uint32_t slot = ecs_find(w, body->object_id);
+
+		if (slot != ECS_NONE)
+			destroy_slot(w, slot);
+	}
+}
+
+static int apply_node(struct ecs_world *w, uint32_t slot, const struct ruleset6_node *n)
+{
+	if (n->account != 0 && ecs_set_player(w, slot, n->account) != 0)
+		return -1;
+	ecs_set_kind(w, slot, n->kind);
+	if (n->name_len != 0)
+		ecs_set_name(w, slot, n->name, n->name_len > 32 ? 32 : n->name_len);
+	if (n->has_qty)
+		ecs_set_qty(w, slot, n->qty);
+	if (n->has_cap)
+		ecs_set_cap(w, slot, n->cap);
+	w->gm[slot] = n->gm;
+	w->ident_actor[slot] = n->actor_id;
+	w->caste_id[slot] = n->caste_id;
+	w->health[slot] = n->health;
+	w->thirst[slot] = n->thirst;
+	w->hunger[slot] = n->hunger;
+	w->ident_kind[slot] = n->ident_kind;
+	w->ident_singleton[slot] = n->ident_singleton;
+	if (n->caste_len != 0 && n->caste_len <= 32) {
+		w->caste_len[slot] = n->caste_len;
+		memcpy(w->caste[slot], n->caste, n->caste_len);
+	}
+	if (n->ident_kind != 0)
+		w->mask[slot] |= ECS_VITALS | ECS_IDENTITY;
+	w->agent_version[slot] = n->agent_version;
+	if (n->has_inv)
+		w->mask[slot] |= ECS_INV;
+	return 0;
+}
+
+static int closure_ids_ok(const struct ecs_world *w, const struct ruleset6_body *in)
+{
+	uint32_t i;
+	uint32_t j;
+
+	if (in->object_id == 0 || in->inv_n > 8 || in->node_n > ECS_MAX)
+		return 0;
+	if (in->node_n > 0 && in->node == NULL)
+		return 0;
+	if (ecs_find(w, in->object_id) != ECS_NONE)
+		return 0;
+	for (i = 0; i < in->inv_n; i++) {
+		if (in->child[i] >= in->node_n)
+			return 0;
+	}
+	for (i = 0; i < in->node_n; i++) {
+		const struct ruleset6_node *n = &in->node[i];
+
+		if (n->object_id == 0 || n->object_id == in->object_id)
+			return 0;
+		if (ecs_find(w, n->object_id) != ECS_NONE)
+			return 0;
+		if (n->child_n > 8)
+			return 0;
+		for (j = 0; j < n->child_n; j++) {
+			if (n->child[j] >= in->node_n)
+				return 0;
+		}
+		for (j = 0; j < i; j++) {
+			if (in->node[j].object_id == n->object_id)
+				return 0;
+		}
+	}
+	return 1;
+}
+
+static void body_as_node(const struct ruleset6_body *b, struct ruleset6_node *n)
+{
+	memset(n, 0, sizeof *n);
+	n->object_id = b->object_id;
+	n->account = b->account;
+	n->actor_id = b->actor_id;
+	n->kind = b->kind;
+	n->caste_id = b->caste_id;
+	n->qty = b->qty;
+	n->cap = b->cap;
+	n->gm = b->gm;
+	n->health = b->health;
+	n->thirst = b->thirst;
+	n->hunger = b->hunger;
+	n->ident_kind = b->ident_kind;
+	n->ident_singleton = b->ident_singleton;
+	n->has_inv = b->has_inv;
+	n->has_qty = b->has_qty;
+	n->has_cap = b->has_cap;
+	n->name_len = b->name_len;
+	n->caste_len = b->caste_len;
+	memcpy(n->name, b->name, sizeof n->name);
+	memcpy(n->caste, b->caste, sizeof n->caste);
+	n->child_n = b->inv_n;
+	memcpy(n->child, b->child, sizeof n->child);
+	n->agent_version = b->agent_version;
+}
+
+/* Spawns the closure. place_root puts the root on (x, y). Children
+ * stay in their parent's pack. A failure destroys what this call
+ * spawned and leaves the pool for the caller.
+ */
+static int spawn_closure(struct ecs_world *w, const struct ruleset6_body *in, int place_root,
+			 int32_t x, int32_t y, uint32_t *root_slot)
+{
+	struct ruleset6_node root;
+	uint32_t *slots;
+	uint32_t nslot = 0;
+	uint32_t i;
+	uint16_t code;
+	uint32_t detail;
+
+	if (w == NULL || in == NULL || !closure_ids_ok(w, in))
+		return -1;
+	if (place_root && !cell_enterable(w, ECS_NONE, x, y, &code, &detail))
+		return -1;
+	slots = calloc((size_t)in->node_n + 1u, sizeof *slots);
+	if (slots == NULL)
+		return -1;
+	body_as_node(in, &root);
+	slots[nslot] = ecs_spawn(w, in->object_id);
+	if (slots[nslot] == ECS_NONE) {
+		free(slots);
+		return -1;
+	}
+	nslot++;
+	for (i = 0; i < in->node_n; i++) {
+		slots[nslot] = ecs_spawn(w, in->node[i].object_id);
+		if (slots[nslot] == ECS_NONE) {
+			uint32_t k;
+
+			for (k = nslot; k > 0; k--)
+				destroy_slot(w, slots[k - 1u]);
+			free(slots);
+			return -1;
+		}
+		nslot++;
+	}
+	if (apply_node(w, slots[0], &root) != 0) {
+		uint32_t k;
+
+		for (k = nslot; k > 0; k--)
+			destroy_slot(w, slots[k - 1u]);
+		free(slots);
+		return -1;
+	}
+	for (i = 0; i < in->node_n; i++) {
+		if (apply_node(w, slots[i + 1u], &in->node[i]) != 0) {
+			uint32_t k;
+
+			for (k = nslot; k > 0; k--)
+				destroy_slot(w, slots[k - 1u]);
+			free(slots);
+			return -1;
+		}
+	}
+	for (i = 0; i < in->inv_n; i++) {
+		uint32_t idx = in->child[i];
+
+		if (ecs_inv_add(w, slots[0], in->node[idx].object_id) != 0) {
+			uint32_t k;
+
+			for (k = nslot; k > 0; k--)
+				destroy_slot(w, slots[k - 1u]);
+			free(slots);
+			return -1;
+		}
+	}
+	for (i = 0; i < in->node_n; i++) {
+		uint32_t c;
+
+		for (c = 0; c < in->node[i].child_n; c++) {
+			uint32_t idx = in->node[i].child[c];
+
+			if (ecs_inv_add(w, slots[i + 1u], in->node[idx].object_id) != 0) {
+				uint32_t k;
+
+				for (k = nslot; k > 0; k--)
+					destroy_slot(w, slots[k - 1u]);
+				free(slots);
+				return -1;
+			}
+		}
+	}
+	if (place_root)
+		place(w, slots[0], x, y);
+	note_spawn_id(w, in->object_id);
+	for (i = 0; i < in->node_n; i++)
+		note_spawn_id(w, in->node[i].object_id);
+	if (root_slot != NULL)
+		*root_slot = slots[0];
+	free(slots);
+	store_touch();
+	return 0;
 }
 
 uint64_t ruleset6_cross_post(const struct ruleset6_body *body)
@@ -6292,9 +6703,6 @@ int ruleset6_detach(void *state, uint64_t object_id, struct ruleset6_body *out)
 {
 	struct ecs_world *w;
 	uint32_t slot;
-	uint32_t n;
-	uint32_t i;
-	uint64_t held[8];
 
 	ruleset6_use(state);
 	if (rs6 == NULL || out == NULL || object_id == 0)
@@ -6303,168 +6711,41 @@ int ruleset6_detach(void *state, uint64_t object_id, struct ruleset6_body *out)
 	slot = ecs_find(w, object_id);
 	if (slot == ECS_NONE || (w->mask[slot] & ECS_POS) == 0)
 		return -1;
-	memset(out, 0, sizeof *out);
-	out->object_id = object_id;
-	if (w->mask[slot] & ECS_KIND)
-		out->kind = w->kind[slot];
-	if (w->mask[slot] & ECS_NAME)
-		copy_text(out->name, &out->name_len, w->name[slot], w->name_len[slot]);
-	if (w->mask[slot] & ECS_PLAYER)
-		out->account = w->account[slot];
-	out->actor_id = w->ident_actor[slot];
-	out->caste_id = w->caste_id[slot];
-	out->gm = w->gm[slot];
-	out->health = w->health[slot];
-	out->thirst = w->thirst[slot];
-	out->hunger = w->hunger[slot];
-	out->ident_kind = w->ident_kind[slot];
-	out->ident_singleton = w->ident_singleton[slot];
-	if ((w->mask[slot] & ECS_IDENTITY) != 0 && w->caste_len[slot] != 0)
-		copy_text(out->caste, &out->caste_len, w->caste[slot], w->caste_len[slot]);
-	out->agent_version = w->agent_version[slot];
-	out->has_inv = (w->mask[slot] & ECS_INV) != 0;
+	if (copy_closure(w, slot, out) != 0)
+		return -1;
 	w->cross_actor = out->actor_id;
 	w->cross_version = ruleset6_cross_post(out);
-	n = w->inv_n[slot];
-	if (n > 8)
-		n = 8;
-	for (i = 0; i < n; i++)
-		held[i] = w->inv[slot][i];
-	for (i = 0; i < n; i++) {
-		uint32_t islot;
-		struct ruleset6_item *it;
-
-		if (held[i] == 0 || held[i] == object_id)
-			continue;
-		islot = ecs_find(w, held[i]);
-		if (islot == ECS_NONE || islot == slot || out->inv_n >= 8)
-			continue;
-		it = &out->inv[out->inv_n];
-		it->object_id = held[i];
-		if (w->mask[islot] & ECS_KIND)
-			it->kind = w->kind[islot];
-		if (w->mask[islot] & ECS_NAME)
-			copy_text(it->name, &it->name_len, w->name[islot], w->name_len[islot]);
-		if (w->mask[islot] & ECS_QTY)
-			it->qty = w->qty[islot];
-		if (w->mask[islot] & ECS_CAP)
-			it->cap = w->capv[islot];
-		out->inv_n++;
-	}
-	for (i = 0; i < out->inv_n; i++) {
-		uint32_t islot = ecs_find(w, out->inv[i].object_id);
-
-		if (islot != ECS_NONE)
-			destroy_slot(w, islot);
-	}
-	destroy_slot(w, slot);
+	discard_ids(w, out);
 	store_touch();
 	return 0;
 }
 
 int ruleset6_attach(void *state, const struct ruleset6_body *in, int32_t x, int32_t y)
 {
-	struct ecs_world *w;
-	uint32_t slot;
-	uint32_t items[8];
-	uint32_t nitem = 0;
-	uint32_t i;
-	uint16_t code;
-	uint32_t detail;
-
 	ruleset6_use(state);
-	if (rs6 == NULL || in == NULL || in->object_id == 0 || in->inv_n > 8)
+	if (rs6 == NULL || in == NULL)
 		return -1;
-	w = rs6;
-	if (ecs_find(w, in->object_id) != ECS_NONE)
-		return -1;
-	for (i = 0; i < in->inv_n; i++) {
-		uint32_t j;
-
-		if (in->inv[i].object_id == 0 || in->inv[i].object_id == in->object_id)
-			return -1;
-		if (ecs_find(w, in->inv[i].object_id) != ECS_NONE)
-			return -1;
-		for (j = 0; j < i; j++) {
-			if (in->inv[j].object_id == in->inv[i].object_id)
-				return -1;
-		}
-	}
-	if (!cell_enterable(w, ECS_NONE, x, y, &code, &detail))
-		return -1;
-	slot = ecs_spawn(w, in->object_id);
-	if (slot == ECS_NONE)
-		return -1;
-	for (i = 0; i < in->inv_n; i++) {
-		uint32_t islot = ecs_spawn(w, in->inv[i].object_id);
-
-		if (islot == ECS_NONE) {
-			destroy_spawned(w, slot, items, nitem);
-			return -1;
-		}
-		items[nitem++] = islot;
-	}
-	if (in->account != 0 && ecs_set_player(w, slot, in->account) != 0) {
-		destroy_spawned(w, slot, items, nitem);
-		return -1;
-	}
-	ecs_set_kind(w, slot, in->kind);
-	if (in->name_len != 0)
-		ecs_set_name(w, slot, in->name, in->name_len > 32 ? 32 : in->name_len);
-	w->gm[slot] = in->gm;
-	w->ident_actor[slot] = in->actor_id;
-	w->caste_id[slot] = in->caste_id;
-	w->health[slot] = in->health;
-	w->thirst[slot] = in->thirst;
-	w->hunger[slot] = in->hunger;
-	w->ident_kind[slot] = in->ident_kind;
-	w->ident_singleton[slot] = in->ident_singleton;
-	if (in->caste_len != 0 && in->caste_len <= 32) {
-		w->caste_len[slot] = in->caste_len;
-		memcpy(w->caste[slot], in->caste, in->caste_len);
-	}
-	if (in->ident_kind != 0)
-		w->mask[slot] |= ECS_VITALS | ECS_IDENTITY;
-	for (i = 0; i < nitem; i++) {
-		const struct ruleset6_item *it = &in->inv[i];
-
-		ecs_set_kind(w, items[i], it->kind);
-		if (it->name_len != 0)
-			ecs_set_name(w, items[i], it->name, it->name_len > 32 ? 32 : it->name_len);
-		ecs_set_qty(w, items[i], it->qty);
-		ecs_set_cap(w, items[i], it->cap);
-		if (ecs_inv_add(w, slot, it->object_id) != 0) {
-			destroy_spawned(w, slot, items, nitem);
-			return -1;
-		}
-	}
-	/* An empty pack is not an item. ecs_inv_add is what sets the
-	 * component, so a unit that crossed with nothing would publish
-	 * no pack and harvest would not be offered. Restore the bit.
-	 */
-	if (in->has_inv)
-		w->mask[slot] |= ECS_INV;
-	w->agent_version[slot] = in->agent_version;
-	place(w, slot, x, y);
-	note_spawn_id(w, in->object_id);
-	for (i = 0; i < in->inv_n; i++)
-		note_spawn_id(w, in->inv[i].object_id);
-	store_touch();
-	return 0;
+	return spawn_closure(rs6, in, 1, x, y, NULL);
 }
 
-static void fill_carried(const struct ecs_world *w, uint32_t islot, struct ruleset6_item *it)
+/* Copies the entity and its pack, then removes it. The pool stays
+ * with the caller. A failed remove frees that pool and leaves the
+ * entity where it was.
+ */
+static int take_closure(struct ecs_world *w, uint32_t holder, uint32_t held,
+			struct ruleset6_body *item, int from_pack)
 {
-	memset(it, 0, sizeof *it);
-	it->object_id = w->id[islot];
-	if (w->mask[islot] & ECS_KIND)
-		it->kind = w->kind[islot];
-	if (w->mask[islot] & ECS_NAME)
-		copy_text(it->name, &it->name_len, w->name[islot], w->name_len[islot]);
-	if (w->mask[islot] & ECS_QTY)
-		it->qty = w->qty[islot];
-	if (w->mask[islot] & ECS_CAP)
-		it->cap = w->capv[islot];
+	if (item == NULL)
+		return -1;
+	if (copy_closure(w, held, item) != 0)
+		return -1;
+	if (from_pack && ecs_inv_remove(w, holder, item->object_id) != 0) {
+		ruleset6_body_release(item);
+		return -1;
+	}
+	discard_ids(w, item);
+	store_touch();
+	return 0;
 }
 
 static int cell_refused(struct ecs_world *w, struct proto_map6_chunk *chunk,
@@ -6475,7 +6756,7 @@ static int cell_refused(struct ecs_world *w, struct proto_map6_chunk *chunk,
 }
 
 int ruleset6_cell_auth(void *state, const struct proto_action *slot, int in_range,
-		       struct ruleset6_item *item)
+		       struct ruleset6_body *item)
 {
 	struct proto_map6_chunk *chunk = state;
 	struct ecs_world *w;
@@ -6500,11 +6781,8 @@ int ruleset6_cell_auth(void *state, const struct proto_action *slot, int in_rang
 		held = ecs_find(w, slot->target_id);
 		if (held == ECS_NONE || !item_kind(w, held) || !inv_has(w, who, slot->target_id))
 			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
-		fill_carried(w, held, item);
-		if (ecs_inv_remove(w, who, slot->target_id) != 0)
+		if (take_closure(w, who, held, item, 1) != 0)
 			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
-		destroy_slot(w, held);
-		store_touch();
 		bump_agent(w, who);
 		return 0;
 	}
@@ -6541,7 +6819,7 @@ static int cell_done(struct ecs_world *w, struct proto_map6_chunk *chunk,
 }
 
 static int cell_drop_place(struct ecs_world *w, struct proto_map6_chunk *chunk,
-			   const struct proto_action *slot, const struct ruleset6_item *item)
+			   const struct proto_action *slot, const struct ruleset6_body *item)
 {
 	uint16_t code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
 	uint32_t detail = 0;
@@ -6553,17 +6831,8 @@ static int cell_drop_place(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	if (!cell_enterable(w, ECS_NONE, slot->x, slot->y, &code, &detail) ||
 	    ecs_at(w, slot->x, slot->y, occ, 1) != 0)
 		return cell_done(w, chunk, slot, code, detail, 1);
-	spawned = ecs_spawn(w, item->object_id);
-	if (spawned == ECS_NONE)
+	if (spawn_closure(w, item, 1, slot->x, slot->y, &spawned) != 0)
 		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_FULL, 0, 1);
-	place(w, spawned, slot->x, slot->y);
-	ecs_set_kind(w, spawned, item->kind);
-	if (item->name_len != 0)
-		ecs_set_name(w, spawned, item->name, item->name_len > 32 ? 32 : item->name_len);
-	ecs_set_qty(w, spawned, item->qty);
-	ecs_set_cap(w, spawned, item->cap);
-	note_spawn_id(w, item->object_id);
-	store_touch();
 	note_position(w, slot->actor_id, item->object_id, 0, 0, 0, slot->x, slot->y);
 	note_inventory(w, slot->actor_id, item->object_id, 0, item_add(w, spawned),
 		       item_add(w, spawned), "drop");
@@ -6715,7 +6984,7 @@ static int cell_destroy_one(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	uint32_t occ[4];
 	uint32_t n;
 	uint32_t body;
-	uint64_t account = 0;
+	uint32_t kicks;
 
 	n = ecs_at(w, slot->x, slot->y, occ, 4);
 	if (n == 0)
@@ -6723,14 +6992,12 @@ static int cell_destroy_one(struct ecs_world *w, struct proto_map6_chunk *chunk,
 	if (n != 1)
 		return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, 0);
 	body = occ[0];
-	if (w->caste_id[body] < 1 && (w->mask[body] & ECS_PLAYER))
-		account = w->account[body];
-	destroy_tree(w, body, slot->actor_id, "destroy");
+	kicks = destroy_tree(w, body, slot->actor_id, "destroy", chunk, slot);
 	store_touch();
-	if (account != 0)
-		finish_account(w, chunk, slot, account, (uint16_t)PROTO_RESULT_OK);
-	else
+	if (kicks == 0)
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
+	else
+		project(w, chunk);
 	return 0;
 }
 
@@ -6819,7 +7086,7 @@ static int cell_scan_one(struct ecs_world *w, struct proto_map6_chunk *chunk,
 }
 
 int ruleset6_cell_apply(void *state, const struct proto_action *slot,
-			const struct ruleset6_item *item)
+			const struct ruleset6_body *item)
 {
 	struct proto_map6_chunk *chunk = state;
 	struct ecs_world *w;
@@ -6847,7 +7114,7 @@ int ruleset6_cell_apply(void *state, const struct proto_action *slot,
 	return cell_done(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0, 0);
 }
 
-int ruleset6_cell_restore(void *state, uint64_t actor_id, const struct ruleset6_item *item)
+int ruleset6_cell_restore(void *state, uint64_t actor_id, const struct ruleset6_body *item)
 {
 	struct ecs_world *w;
 	uint32_t who;
@@ -6860,21 +7127,12 @@ int ruleset6_cell_restore(void *state, uint64_t actor_id, const struct ruleset6_
 	who = actor_body(w, actor_id);
 	if (who == ECS_NONE)
 		return -1;
-	if (ecs_find(w, item->object_id) != ECS_NONE)
+	if (spawn_closure(w, item, 0, 0, 0, &slot) != 0)
 		return -1;
-	slot = ecs_spawn(w, item->object_id);
-	if (slot == ECS_NONE)
-		return -1;
-	ecs_set_kind(w, slot, item->kind);
-	if (item->name_len != 0)
-		ecs_set_name(w, slot, item->name, item->name_len > 32 ? 32 : item->name_len);
-	ecs_set_qty(w, slot, item->qty);
-	ecs_set_cap(w, slot, item->cap);
 	if (ecs_inv_add(w, who, item->object_id) != 0) {
-		destroy_slot(w, slot);
+		discard_ids(w, item);
 		return -1;
 	}
-	note_spawn_id(w, item->object_id);
 	store_touch();
 	bump_agent(w, who);
 	return 0;
@@ -6896,27 +7154,6 @@ static int entity_verb(uint16_t action)
 	       action == (uint16_t)PROTO_ACTION_DEPOSIT ||
 	       action == (uint16_t)PROTO_ACTION_WITHDRAW ||
 	       action == (uint16_t)PROTO_ACTION_PICKUP;
-}
-
-static int spawn_item(struct ecs_world *w, const struct ruleset6_item *item, uint32_t *out)
-{
-	uint32_t slot;
-
-	if (item == NULL || item->object_id == 0)
-		return -1;
-	if (ecs_find(w, item->object_id) != ECS_NONE)
-		return -1;
-	slot = ecs_spawn(w, item->object_id);
-	if (slot == ECS_NONE)
-		return -1;
-	ecs_set_kind(w, slot, item->kind);
-	if (item->name_len != 0)
-		ecs_set_name(w, slot, item->name, item->name_len > 32 ? 32 : item->name_len);
-	ecs_set_qty(w, slot, item->qty);
-	ecs_set_cap(w, slot, item->cap);
-	note_spawn_id(w, item->object_id);
-	*out = slot;
-	return 0;
 }
 
 int ruleset6_entity_at(void *state, uint64_t object_id, int32_t *x, int32_t *y,
@@ -6957,7 +7194,7 @@ int ruleset6_entity_at(void *state, uint64_t object_id, int32_t *x, int32_t *y,
 }
 
 int ruleset6_entity_auth(void *state, const struct proto_action *slot, int in_range,
-			 struct ruleset6_item *item)
+			 struct ruleset6_body *item)
 {
 	struct proto_map6_chunk *chunk = state;
 	struct ecs_world *w;
@@ -6980,11 +7217,8 @@ int ruleset6_entity_auth(void *state, const struct proto_action *slot, int in_ra
 		held = ecs_find(w, slot->target_id);
 		if (held == ECS_NONE || !item_kind(w, held) || !inv_has(w, who, slot->target_id))
 			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
-		fill_carried(w, held, item);
-		if (ecs_inv_remove(w, who, slot->target_id) != 0)
+		if (take_closure(w, who, held, item, 1) != 0)
 			return cell_refused(w, chunk, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED);
-		destroy_slot(w, held);
-		store_touch();
 		bump_agent(w, who);
 		return 0;
 	}
@@ -6994,7 +7228,7 @@ int ruleset6_entity_auth(void *state, const struct proto_action *slot, int in_ra
 }
 
 int ruleset6_entity_apply(void *state, const struct proto_action *slot,
-			  struct ruleset6_item *item, int32_t *cell_x, int32_t *cell_y,
+			  struct ruleset6_body *item, int32_t *cell_x, int32_t *cell_y,
 			  int32_t *undo_qty, uint64_t *holder, uint16_t *code)
 {
 	struct ecs_world *w;
@@ -7029,10 +7263,13 @@ int ruleset6_entity_apply(void *state, const struct proto_action *slot,
 				*code = (uint16_t)PROTO_RESULT_FULL;
 			return -1;
 		}
+		ruleset6_body_release(item);
 		memset(item, 0, sizeof *item);
 		item->object_id = id;
 		item->kind = RULESET6_KIND_MEAT;
+		item->has_qty = 1;
 		item->qty = 1;
+		item->has_cap = 1;
 		item->cap = INT32_MIN;
 		copy_text(item->name, &item->name_len, "meat", 4);
 		store_touch();
@@ -7053,14 +7290,13 @@ int ruleset6_entity_apply(void *state, const struct proto_action *slot,
 				*code = (uint16_t)PROTO_RESULT_FULL;
 			return -1;
 		}
-		if (spawn_item(w, item, &spawned) != 0) {
+		if (spawn_closure(w, item, 0, 0, 0, &spawned) != 0) {
 			if (code != NULL)
 				*code = (uint16_t)PROTO_RESULT_FULL;
 			return -1;
 		}
-		ecs_clear_pos(w, spawned);
 		if (ecs_inv_add(w, hall, item->object_id) != 0) {
-			destroy_slot(w, spawned);
+			discard_ids(w, item);
 			if (code != NULL)
 				*code = (uint16_t)PROTO_RESULT_FULL;
 			return -1;
@@ -7073,7 +7309,7 @@ int ruleset6_entity_apply(void *state, const struct proto_action *slot,
 	if (action == (uint16_t)PROTO_ACTION_WITHDRAW ||
 	    action == (uint16_t)PROTO_ACTION_PICKUP) {
 		uint32_t found = ecs_find(w, slot->target_id);
-		uint32_t who;
+		uint32_t who = ECS_NONE;
 
 		if (found == ECS_NONE)
 			return -1;
@@ -7094,14 +7330,10 @@ int ruleset6_entity_apply(void *state, const struct proto_action *slot,
 				*cell_x = w->x[who];
 			if (cell_y != NULL)
 				*cell_y = w->y[who];
-			if (ecs_inv_remove(w, who, slot->target_id) != 0)
-				return -1;
 		}
-		fill_carried(w, found, item);
-		if (action == (uint16_t)PROTO_ACTION_PICKUP)
-			ecs_clear_pos(w, found);
-		destroy_slot(w, found);
-		store_touch();
+		if (take_closure(w, who, found, item,
+				 action == (uint16_t)PROTO_ACTION_WITHDRAW) != 0)
+			return -1;
 		if (code != NULL)
 			*code = (uint16_t)PROTO_RESULT_OK;
 		return 0;
@@ -7110,7 +7342,7 @@ int ruleset6_entity_apply(void *state, const struct proto_action *slot,
 }
 
 int ruleset6_entity_finish(void *state, const struct proto_action *slot,
-			   const struct ruleset6_item *item)
+			   const struct ruleset6_body *item)
 {
 	struct proto_map6_chunk *chunk = state;
 	struct ecs_world *w;
@@ -7128,11 +7360,10 @@ int ruleset6_entity_finish(void *state, const struct proto_action *slot,
 		finish_action(w, chunk, slot, (uint16_t)PROTO_RESULT_OK, 0);
 		return 0;
 	}
-	if (item == NULL || spawn_item(w, item, &spawned) != 0)
+	if (item == NULL || spawn_closure(w, item, 0, 0, 0, &spawned) != 0)
 		return -1;
-	ecs_clear_pos(w, spawned);
 	if (ecs_inv_add(w, who, item->object_id) != 0) {
-		destroy_slot(w, spawned);
+		discard_ids(w, item);
 		return -1;
 	}
 	store_touch();
@@ -7142,7 +7373,7 @@ int ruleset6_entity_finish(void *state, const struct proto_action *slot,
 }
 
 int ruleset6_entity_restore(void *state, const struct proto_action *slot,
-			    const struct ruleset6_item *item, int32_t cell_x, int32_t cell_y,
+			    const struct ruleset6_body *item, int32_t cell_x, int32_t cell_y,
 			    int32_t undo_qty, uint64_t holder)
 {
 	struct ecs_world *w;
@@ -7154,19 +7385,22 @@ int ruleset6_entity_restore(void *state, const struct proto_action *slot,
 		return -1;
 	w = rs6;
 	if (slot->action_id == (uint16_t)PROTO_ACTION_DEPOSIT) {
-		uint32_t found;
+		uint32_t root;
+		uint32_t holder_slot;
 
 		if (item == NULL || item->object_id == 0)
 			return -1;
-		found = ecs_find(w, item->object_id);
-		if (found != ECS_NONE) {
-			uint32_t held = holder_of(w, item->object_id);
-
-			if (held != ECS_NONE)
-				ecs_inv_remove(w, held, item->object_id);
-			destroy_slot(w, found);
-			store_touch();
+		/* The hall still lists the root. Children live in the bag,
+		 * which discard removes with the root.
+		 */
+		root = ecs_find(w, item->object_id);
+		if (root != ECS_NONE) {
+			holder_slot = holder_of(w, item->object_id);
+			if (holder_slot != ECS_NONE)
+				ecs_inv_remove(w, holder_slot, item->object_id);
 		}
+		discard_ids(w, item);
+		store_touch();
 		if (actor_body(w, slot->actor_id) == ECS_NONE)
 			return 1;
 		return ruleset6_cell_restore(state, slot->actor_id, item);
@@ -7187,21 +7421,20 @@ int ruleset6_entity_restore(void *state, const struct proto_action *slot,
 		store_touch();
 		return 0;
 	}
-	if (item == NULL || spawn_item(w, item, &spawned) != 0)
+	if (item == NULL)
 		return -1;
 	if (slot->action_id == (uint16_t)PROTO_ACTION_PICKUP) {
-		place(w, spawned, cell_x, cell_y);
-		store_touch();
+		if (spawn_closure(w, item, 1, cell_x, cell_y, &spawned) != 0)
+			return -1;
 		return 0;
 	}
 	who = ecs_find(w, holder);
-	if (who == ECS_NONE) {
-		destroy_slot(w, spawned);
+	if (who == ECS_NONE)
 		return -1;
-	}
-	ecs_clear_pos(w, spawned);
+	if (spawn_closure(w, item, 0, 0, 0, &spawned) != 0)
+		return -1;
 	if (ecs_inv_add(w, who, item->object_id) != 0) {
-		destroy_slot(w, spawned);
+		discard_ids(w, item);
 		return -1;
 	}
 	store_touch();
@@ -7230,7 +7463,7 @@ void ruleset6_entity_reap(void *state, const struct proto_action *slot)
 	deer = ecs_find(w, slot->target_id);
 	if (deer == ECS_NONE || (w->mask[deer] & ECS_QTY) == 0 || w->qty[deer] > 0)
 		return;
-	destroy_tree(w, deer, slot->actor_id, "harvest");
+	destroy_tree(w, deer, slot->actor_id, "harvest", NULL, NULL);
 	store_touch();
 }
 
@@ -8259,6 +8492,106 @@ int ruleset6_test_last_result(uint16_t *code, uint64_t *target)
 	row = &rs6->results[rs6->result_n - 1u];
 	*code = row->result_code;
 	*target = row->target_id;
+	return 0;
+}
+
+int ruleset6_test_result(uint32_t index, uint16_t *action, uint16_t *code, uint64_t *target)
+{
+	struct proto_map6_result *row;
+
+	if (rs6 == NULL || action == NULL || code == NULL || target == NULL ||
+	    index >= rs6->result_n)
+		return -1;
+	row = &rs6->results[index];
+	*action = row->action_id;
+	*code = row->result_code;
+	*target = row->target_id;
+	return 0;
+}
+
+int ruleset6_test_held(uint64_t object_id, uint32_t index, uint64_t *out_id)
+{
+	uint32_t slot;
+
+	if (rs6 == NULL || out_id == NULL)
+		return -1;
+	slot = ecs_find(rs6, object_id);
+	if (slot == ECS_NONE || (rs6->mask[slot] & ECS_INV) == 0 || index >= rs6->inv_n[slot])
+		return -1;
+	*out_id = rs6->inv[slot][index];
+	return 0;
+}
+
+int ruleset6_test_account(uint64_t object_id, uint64_t *out)
+{
+	uint32_t slot;
+
+	if (rs6 == NULL || out == NULL)
+		return -1;
+	slot = ecs_find(rs6, object_id);
+	if (slot == ECS_NONE || (rs6->mask[slot] & ECS_PLAYER) == 0)
+		return -1;
+	*out = rs6->account[slot];
+	return 0;
+}
+
+/* Spawns into a holder's pack. A bag gets an empty pack and a capacity. */
+int ruleset6_test_tuck(uint64_t holder_id, uint32_t kind, const char *name, uint16_t name_len,
+		       int32_t qty, uint64_t *out_id)
+{
+	uint32_t who;
+	uint32_t item;
+	uint64_t id;
+
+	if (rs6 == NULL || out_id == NULL || name_len > PROTO_MAP6_NAME_MAX)
+		return -1;
+	if (name_len != 0 && name == NULL)
+		return -1;
+	who = ecs_find(rs6, holder_id);
+	if (who == ECS_NONE || rs6->inv_n[who] >= ECS_INV_CAP)
+		return -1;
+	id = take_id();
+	if (id == 0)
+		return -1;
+	item = ecs_spawn(rs6, id);
+	if (item == ECS_NONE)
+		return -1;
+	ecs_set_kind(rs6, item, kind);
+	if (name_len != 0)
+		ecs_set_name(rs6, item, name, name_len);
+	ecs_set_qty(rs6, item, qty);
+	if (kind == RULESET6_KIND_BAG) {
+		ecs_set_cap(rs6, item, 100);
+		rs6->mask[item] |= ECS_INV;
+		rs6->inv_n[item] = 0;
+	}
+	ecs_clear_pos(rs6, item);
+	if (ecs_inv_add(rs6, who, id) != 0) {
+		destroy_slot(rs6, item);
+		return -1;
+	}
+	store_touch();
+	*out_id = id;
+	return 0;
+}
+
+int ruleset6_test_move_into(uint64_t holder_id, uint64_t object_id)
+{
+	uint32_t who;
+	uint32_t item;
+
+	if (rs6 == NULL)
+		return -1;
+	who = ecs_find(rs6, holder_id);
+	item = ecs_find(rs6, object_id);
+	if (who == ECS_NONE || item == ECS_NONE || who == item)
+		return -1;
+	if (rs6->inv_n[who] >= ECS_INV_CAP)
+		return -1;
+	ecs_clear_pos(rs6, item);
+	if (ecs_inv_add(rs6, who, object_id) != 0)
+		return -1;
+	store_touch();
 	return 0;
 }
 #endif
