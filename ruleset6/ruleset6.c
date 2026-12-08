@@ -5201,6 +5201,121 @@ void ruleset6_apply_capability(void *state, const struct proto_action *slot,
 		deposit_action(rs6, chunk, &act);
 }
 
+/* 0 is a current move-to and *target is set. Nothing is recorded.
+ * 1 is not a move-to, including a parse that never closed, so
+ * apply_capability records that field error once. 2 is a move-to
+ * whose refusal is already recorded.
+ */
+int ruleset6_capability_move(void *state, const struct proto_action *slot,
+			     const uint8_t *bytes, uint32_t nbytes, uint64_t *target)
+{
+	struct proto_map6_chunk *chunk = state;
+	struct cap_form form;
+	struct proto_action act;
+	uint32_t who;
+
+	ruleset6_use(state);
+	if (rs6 == NULL || chunk == NULL || slot == NULL || target == NULL)
+		return 1;
+	if (!tick_latched) {
+		tick_blocked = paused;
+		tick_latched = 1;
+		tick_world = rs6->world_version;
+	}
+	memset(&form, 0, sizeof form);
+	if (!proto_capability_bytes_ok(bytes, nbytes) || cap_parse(bytes, nbytes, &form) != 0)
+		return 1;
+	if (!form.afford_set || form.afford != 1)
+		return 1;
+	if (!cap_complete(&form)) {
+		cap_fail_field(rs6, slot, &form);
+		return 2;
+	}
+	if (form.schema != 1u) {
+		cap_reject_form(rs6, slot, (uint16_t)PROTO_VIEW_REJECT_BAD_SCHEMA, &form);
+		return 2;
+	}
+	if (form.expiry <= rs6->sim_tick) {
+		cap_reject_form(rs6, slot, (uint16_t)PROTO_VIEW_REJECT_EXPIRED, &form);
+		return 2;
+	}
+	who = actor_body(rs6, slot->actor_id);
+	if (form.world_version < tick_world ||
+	    (who != ECS_NONE && form.agent_version < rs6->agent_version[who])) {
+		cap_reject_form(rs6, slot, (uint16_t)PROTO_VIEW_REJECT_STALE, &form);
+		return 2;
+	}
+	if (!form.token_set || form.token_len < 1 || form.token_len > PROTO_RESUME_TOKEN_MAX) {
+		cap_reject_form(rs6, slot, (uint16_t)PROTO_VIEW_REJECT_BAD_FIELD, &form);
+		return 2;
+	}
+	if (tick_blocked) {
+		cap_note(&act, slot, &form);
+		finish_action(rs6, chunk, &act, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		return 2;
+	}
+	*target = form.target;
+	return 0;
+}
+
+void ruleset6_capability_finish(void *state, const struct proto_action *slot,
+				const uint8_t *bytes, uint32_t nbytes, uint16_t code)
+{
+	struct proto_map6_chunk *chunk = state;
+	struct cap_form form;
+	struct proto_action act;
+
+	ruleset6_use(state);
+	if (rs6 == NULL || chunk == NULL || slot == NULL)
+		return;
+	memset(&form, 0, sizeof form);
+	if (!proto_capability_bytes_ok(bytes, nbytes) || cap_parse(bytes, nbytes, &form) != 0) {
+		finish_action(rs6, chunk, slot, code, 0);
+		return;
+	}
+	cap_note(&act, slot, &form);
+	act.target_id = form.target;
+	act.x = 0;
+	act.y = 0;
+	finish_action(rs6, chunk, &act, code, 0);
+}
+
+int ruleset6_capability_cardinal(const struct proto_action *slot, const uint8_t *bytes,
+				 uint32_t nbytes, uint16_t action, struct proto_action *out)
+{
+	struct cap_form form;
+
+	if (slot == NULL || out == NULL)
+		return -1;
+	memset(&form, 0, sizeof form);
+	if (!proto_capability_bytes_ok(bytes, nbytes) || cap_parse(bytes, nbytes, &form) != 0)
+		return -1;
+	cap_note(out, slot, &form);
+	out->action_id = action;
+	out->target_id = form.target;
+	out->x = 0;
+	out->y = 0;
+	return 0;
+}
+
+int ruleset6_enterable(void *state, uint64_t mover, int32_t x, int32_t y)
+{
+	uint32_t self = ECS_NONE;
+	uint16_t code;
+	uint32_t detail;
+
+	ruleset6_use(state);
+	if (rs6 == NULL)
+		return 0;
+	if (mover != 0) {
+		uint32_t found = ecs_find(rs6, mover);
+
+		if (found != ECS_NONE)
+			self = found;
+	}
+	return cell_enterable(rs6, self, x, y, &code, &detail);
+}
+
 /* Communication posts this when the caste socket registers.
  * No result, no version bump, no store write.
  */
