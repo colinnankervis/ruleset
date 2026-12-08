@@ -390,6 +390,16 @@ static void test_same_tick(const struct sim_ruleset *rs, void *image)
 		       "move stays on the actor leaf");
 		expect(ruleset6_test_result_n(&results) == 0 && results == 0,
 		       "move verb records nothing");
+		{
+			uint64_t named = 0;
+
+			expect(ruleset6_capability_move(image, &tick, (const uint8_t *)text,
+							(uint32_t)strlen(text), &named) == 0,
+			       "current move names the target");
+			expect(named == mark, "move target is the mark");
+			expect(ruleset6_test_result_n(&results) == 0 && results == 0,
+			       "current move records nothing");
+		}
 	}
 
 	memset(&tick, 0, sizeof tick);
@@ -420,6 +430,24 @@ static void test_same_tick(const struct sim_ruleset *rs, void *image)
 	expect(cap_text(text, sizeof text, tick_now, world, agent, walker_actor, "move-to", mark,
 			"agent-stale") > 0,
 	       "agent stale text");
+	{
+		struct proto_action stale;
+		uint64_t named = 0;
+		uint32_t before = 0;
+		uint32_t after = 0;
+
+		memset(&stale, 0, sizeof stale);
+		stale.actor_id = walker_actor;
+		stale.seq = 11;
+		expect(ruleset6_test_result_n(&before) == 0, "count before stale move");
+		expect(ruleset6_capability_move(image, &stale, (const uint8_t *)text,
+						(uint32_t)strlen(text), &named) == 2,
+		       "stale move records");
+		expect(ruleset6_test_result_n(&after) == 0 && after == before + 1u,
+		       "stale move adds one result");
+		expect(ruleset6_test_at(walker, &sx, &sy) == 0 && sx == wx + 1 && sy == wy,
+		       "stale move stayed");
+	}
 	expect(ruleset6_test_capability(image, walker_actor, text, &code, &flag) == 0,
 	       "agent stale result");
 	expect(code == (uint16_t)PROTO_VIEW_REJECT_STALE && flag == 1u, "agent behind is stale");
