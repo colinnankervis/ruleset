@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -130,6 +131,7 @@ static int persist_on;
 static int pause_mode; /* 0 off, 1 any player, 2 game master */
 static int trace_config;
 static ruleset6_log_fn log_fn;
+static ruleset6_note_fn note_fn;
 
 struct ruleset6_link {
 	void *image;
@@ -362,6 +364,27 @@ static uint32_t destroy_tree(struct ecs_world *w, uint32_t slot, uint64_t actor,
 	return kicks;
 }
 
+/* Body is "map <path>: <why>". A null path stays quiet, which is
+ * the generated-leaf load. The hook is the daemon line. Without it
+ * the text keeps the old "simulation:" prefix.
+ */
+static void map_note(const char *path, const char *why)
+{
+	char line[PATH_MAX + 64];
+	int n;
+
+	if (path == NULL || why == NULL)
+		return;
+	n = snprintf(line, sizeof line, "map %s: %s", path, why);
+	if (n < 0)
+		return;
+	if (note_fn != NULL) {
+		note_fn(line);
+		return;
+	}
+	fprintf(stderr, "simulation: %s\n", line);
+}
+
 /* Read the one store. A missing path, a short file, and a file
  * past the size cap all fail.
  */
@@ -374,17 +397,16 @@ static int read_file(const char *path, unsigned char **out, size_t *n, size_t mi
 
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
-		fprintf(stderr, "simulation: map %s: %s\n", path, strerror(errno));
+		map_note(path, strerror(errno));
 		return -1;
 	}
 	if (fstat(fd, &st) != 0) {
-		fprintf(stderr, "simulation: map %s: %s\n", path, strerror(errno));
+		map_note(path, strerror(errno));
 		close(fd);
 		return -1;
 	}
 	if (st.st_size < (off_t)min_n || st.st_size > (1 << 20)) {
-		fprintf(stderr, "simulation: map %s: %s\n", path,
-			st.st_size < (off_t)min_n ? "short" : "bad image");
+		map_note(path, st.st_size < (off_t)min_n ? "short" : "bad image");
 		close(fd);
 		return -1;
 	}
@@ -410,7 +432,7 @@ static int read_file(const char *path, unsigned char **out, size_t *n, size_t mi
 	close(fd);
 	if (got != (size_t)st.st_size) {
 		free(buf);
-		fprintf(stderr, "simulation: map %s: short read\n", path);
+		map_note(path, "short read");
 		return -1;
 	}
 	*out = buf;
@@ -6082,9 +6104,7 @@ static int build_world(const char *path, const unsigned char *map_bytes, size_t 
 	if (bad_map != 0 ||
 	    !grid_rect((const struct proto_map6_cell *)(map_bytes + sizeof hdr),
 		       hdr.cell_count, &width, &height)) {
-		if (path != NULL)
-			fprintf(stderr, "simulation: map %s: %s\n", path,
-				bad_map != 0 ? "bad image" : "bad grid");
+		map_note(path, bad_map != 0 ? "bad image" : "bad grid");
 		return -1;
 	}
 	w = calloc(1, sizeof *w);
@@ -6110,8 +6130,7 @@ static int build_world(const char *path, const unsigned char *map_bytes, size_t 
 		w->cells[slot] = src[ci];
 	}
 	if (parse_obj6(w, obj_bytes, obj_n) != 0) {
-		if (path != NULL)
-			fprintf(stderr, "simulation: map %s: bad image\n", path);
+		map_note(path, "bad image");
 		free_world(w);
 		return -1;
 	}
@@ -6217,7 +6236,7 @@ static int ruleset6_load(const char *path, void **state, uint64_t *nbytes)
 	if (read_file(path, &file, &file_n, 4) != 0)
 		return -1;
 	if (split_store(file, file_n, &cells, &cells_n, &ents, &ents_n) != 0) {
-		fprintf(stderr, "simulation: map %s: bad image\n", path);
+		map_note(path, "bad image");
 		free(file);
 		return -1;
 	}
@@ -7531,6 +7550,11 @@ void ruleset6_face_actors(void *state, uint32_t count[4])
 void ruleset6_set_log(ruleset6_log_fn fn)
 {
 	log_fn = fn;
+}
+
+void ruleset6_set_note(ruleset6_note_fn fn)
+{
+	note_fn = fn;
 }
 
 void ruleset6_set_trace(int on)
