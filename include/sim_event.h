@@ -104,7 +104,11 @@ struct sim_event {
 
 typedef void (*ruleset6_log_fn)(const struct sim_event *ev);
 
+/* Stderr text for the store loader. Not a journal row. */
+typedef void (*ruleset6_note_fn)(const char *line);
+
 void ruleset6_set_log(ruleset6_log_fn fn);
+void ruleset6_set_note(ruleset6_note_fn fn);
 void ruleset6_set_trace(int on);
 void ruleset6_clock(uint64_t *tick, uint64_t *gen, uint64_t *world);
 void ruleset6_request_full(void);
