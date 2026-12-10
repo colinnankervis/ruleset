@@ -155,6 +155,29 @@ static void test_slope(void)
 	expect(ruleset6_test_toward(beside, 41, 40, &action) == 1, "already beside");
 }
 
+static void test_keep_right(void)
+{
+	uint64_t unit = 0;
+	uint64_t block = 0;
+	uint16_t action = 0;
+
+	paint(48, 48, 64, 54, PROTO_TERRAIN_PLAINS);
+	expect(ruleset6_test_place(RULESET6_KIND_UNIT, NULL, 0, 50, 50, 0, 0, &unit) == 0,
+	       "place east unit");
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 51, 50, 1, 1, &block) == 0,
+	       "place east block");
+	expect(ruleset6_test_toward(unit, 54, 50, &action) == 0, "east toward");
+	expect(action == (uint16_t)PROTO_ACTION_S, "eastbound keeps right");
+
+	expect(ruleset6_test_place(RULESET6_KIND_UNIT, NULL, 0, 60, 50, 0, 0, &unit) == 0,
+	       "place west unit");
+	expect(ruleset6_test_place(RULESET6_KIND_DEER, NULL, 0, 59, 50, 1, 1, &block) == 0,
+	       "place west block");
+	action = 0;
+	expect(ruleset6_test_toward(unit, 56, 50, &action) == 0, "west toward");
+	expect(action == (uint16_t)PROTO_ACTION_W, "westbound keeps right");
+}
+
 static const struct proto_map_object *map6_object(const struct proto_map6_chunk *chunk,
 						 uint64_t object_id)
 {
@@ -307,8 +330,9 @@ static void test_room(const struct sim_ruleset *rs, void *image)
 	expect(map6_tail(chunk)->result_count == 0, "claim publishes nothing");
 }
 
-static int cap_text(char *dst, size_t cap, uint64_t tick, uint64_t world, uint64_t agent,
-		    uint64_t actor, const char *afford, uint64_t target, const char *token)
+static int cap_packet(char *dst, size_t cap, uint64_t tick, uint64_t expiry, uint64_t world,
+		      uint64_t agent, uint64_t actor, const char *afford, uint64_t target,
+		      const char *token)
 {
 	int n;
 
@@ -320,10 +344,16 @@ static int cap_text(char *dst, size_t cap, uint64_t tick, uint64_t world, uint64
 		     ":cursor \"cursor\")",
 		     (unsigned long long)tick, (unsigned long long)actor,
 		     (unsigned long long)world, (unsigned long long)agent,
-		     (unsigned long long)(tick + 8u), afford, (unsigned long long)target, token);
+		     (unsigned long long)expiry, afford, (unsigned long long)target, token);
 	if (n < 0 || (size_t)n >= cap)
 		return -1;
 	return n;
+}
+
+static int cap_text(char *dst, size_t cap, uint64_t tick, uint64_t world, uint64_t agent,
+		    uint64_t actor, const char *afford, uint64_t target, const char *token)
+{
+	return cap_packet(dst, cap, tick, tick + 8u, world, agent, actor, afford, target, token);
 }
 
 /* A harvest bumps the live world counter. A move stamped with the
@@ -2538,6 +2568,80 @@ static void test_face(const struct sim_ruleset *rs)
 	       "a hall is not an actor");
 }
 
+/* An expiry at the open tick records the request tick, the expiry,
+ * and that same open tick. A later packet behind the body's agent
+ * counter records stale. Both stay capability rejects at rank 7.
+ */
+static void test_cap_reject(const struct sim_ruleset *rs, void *image)
+{
+	struct sim_event ev;
+	struct proto_action slot;
+	char text[512];
+	char tick_text[32];
+	char expiry_text[32];
+	uint64_t tick = 0;
+	uint64_t world = 0;
+	uint64_t unit = 0;
+	uint64_t actor = 0;
+	uint32_t kind = 0;
+	uint32_t caste = 0;
+	uint32_t inv_n = 0;
+	int32_t qty = 0;
+	int minded = 0;
+	uint16_t code = 0;
+	uint64_t target = 0;
+
+	(void)rs;
+	expect(ruleset6_test_unit(190, 190, 1, &unit) == 0 && unit != 0, "reject unit");
+	expect(ruleset6_test_body(unit, &kind, &actor, &caste, &inv_n, &qty, &minded) == 0 &&
+		       actor != 0,
+	       "reject actor");
+	close_empty(rs, image);
+	expect(ruleset6_test_clock(&tick, &world) == 0, "reject clock");
+	expect(ruleset6_test_events_clear() == 0, "clear before expiry");
+	expect(cap_packet(text, sizeof text, tick, tick, world, 1, actor, "harvest", 1,
+			  "expire-token") > 0,
+	       "expiry text");
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = actor;
+	slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+	slot.seq = 1;
+	ruleset6_apply_capability(image, &slot, (const uint8_t *)text, (uint32_t)strlen(text));
+	expect(count_kind((uint16_t)SIM_EVENT_COMMAND_REJECTED) == 1, "one expiry row");
+	expect(take_kind((uint16_t)SIM_EVENT_COMMAND_REJECTED, 0, &ev) == 0, "expiry row");
+	snprintf(tick_text, sizeof tick_text, "%llu", (unsigned long long)tick);
+	expect(ev.have_action && ev.action_id == (uint16_t)PROTO_ACTION_CAPABILITY, "expiry action");
+	expect(ev.have_detail && strcmp(ev.detail, "expired") == 0, "expiry word");
+	expect(ev.have_old && strcmp(ev.old_value, tick_text) == 0, "expiry request tick");
+	expect(ev.have_new && strcmp(ev.new_value, tick_text) == 0, "expiry horizon");
+	expect(ev.sim_tick == tick, "expiry live tick");
+	expect(ev.have_actor && ev.actor_id == actor, "expiry actor");
+	expect(ev.have_target && ev.target_id == 1, "expiry target");
+	expect(sim_event_rank(&ev) == 7, "expiry rank");
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_VIEW_REJECT_EXPIRED,
+	       "expiry result");
+
+	expect(ruleset6_test_set_agent_version(unit, 5) == 0, "raise agent");
+	expect(ruleset6_test_events_clear() == 0, "clear before stale");
+	expect(cap_packet(text, sizeof text, tick, tick + 8u, world, 4, actor, "harvest", 1,
+			  "stale-token") > 0,
+	       "stale text");
+	snprintf(expiry_text, sizeof expiry_text, "%llu", (unsigned long long)(tick + 8u));
+	ruleset6_apply_capability(image, &slot, (const uint8_t *)text, (uint32_t)strlen(text));
+	expect(count_kind((uint16_t)SIM_EVENT_COMMAND_REJECTED) == 1, "one stale row");
+	expect(take_kind((uint16_t)SIM_EVENT_COMMAND_REJECTED, 0, &ev) == 0, "stale row");
+	expect(ev.have_action && ev.action_id == (uint16_t)PROTO_ACTION_CAPABILITY, "stale action");
+	expect(ev.have_detail && strcmp(ev.detail, "stale") == 0, "stale word");
+	expect(ev.have_old && strcmp(ev.old_value, tick_text) == 0, "stale request tick");
+	expect(ev.have_new && strcmp(ev.new_value, expiry_text) == 0, "stale horizon");
+	expect(ev.sim_tick == tick, "stale live tick");
+	expect(sim_event_rank(&ev) == 7, "stale rank");
+	expect(ruleset6_test_last_result(&code, &target) == 0 &&
+		       code == (uint16_t)PROTO_VIEW_REJECT_STALE,
+	       "stale result");
+}
+
 int main(void)
 {
 	const char *path = "/tmp/ruleset6-fixture.str";
@@ -2600,6 +2704,7 @@ int main(void)
 	expect(mapcells[0].terrain_id == 3u && mapcells[0].watermark == 1u, "stamped");
 
 	test_slope();
+	test_keep_right();
 	test_room(rs, image);
 	test_same_tick(rs, image);
 	test_lives(rs, image);
@@ -2607,6 +2712,7 @@ int main(void)
 	test_cargo(rs, image);
 	test_shapes(rs, image);
 	test_carried_view(rs, image);
+	test_cap_reject(rs, image);
 
 	rs->set_persist(1);
 	expect(rs->save(image, &saved, &saved_n) == 0 && saved != NULL, "save");

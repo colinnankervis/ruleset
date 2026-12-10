@@ -4895,6 +4895,73 @@ static int cap_parse(const uint8_t *bytes, uint32_t n, struct cap_form *form)
 	return 0;
 }
 
+static const char *cap_reason_word(uint16_t reason)
+{
+	switch (reason) {
+	case PROTO_VIEW_REJECT_BAD_TOKEN:
+		return "bad-token";
+	case PROTO_VIEW_REJECT_NOT_ALLOWED:
+		return "not-allowed";
+	case PROTO_VIEW_REJECT_FLOOD:
+		return "flood";
+	case PROTO_VIEW_REJECT_BAD_FIELD:
+		return "bad-field";
+	case PROTO_VIEW_REJECT_QUEUE_FULL:
+		return "queue-full";
+	case PROTO_VIEW_REJECT_STALE:
+		return "stale";
+	case PROTO_VIEW_REJECT_EXPIRED:
+		return "expired";
+	case PROTO_VIEW_REJECT_BAD_SCHEMA:
+		return "bad-schema";
+	case PROTO_VIEW_REJECT_UNKNOWN:
+		return "unknown";
+	case PROTO_VIEW_REJECT_BUSY:
+		return "busy";
+	default:
+		return "reject";
+	}
+}
+
+/* The result prefix can be full and still drop the reject flag.
+ * This row is the record. action_id stays the capability. Rank
+ * stays 7, so the history log does not keep it.
+ */
+static void note_cap_reject(struct ecs_world *w, const struct proto_action *slot,
+			    uint16_t reason, const struct cap_form *form)
+{
+	struct sim_event ev;
+	int n;
+
+	memset(&ev, 0, sizeof ev);
+	ev.kind = (uint16_t)SIM_EVENT_COMMAND_REJECTED;
+	if (slot->actor_id != 0) {
+		ev.actor_id = slot->actor_id;
+		ev.have_actor = 1;
+	}
+	ev.action_id = slot->action_id;
+	ev.have_action = 1;
+	if (form != NULL && form->target_set && form->target != 0) {
+		ev.target_id = form->target;
+		ev.have_target = 1;
+	}
+	put_detail(&ev, cap_reason_word(reason));
+	if (form != NULL && form->tick_set) {
+		n = snprintf(ev.old_value, sizeof ev.old_value, "%llu",
+			     (unsigned long long)form->sim_tick);
+		if (n > 0 && (size_t)n < sizeof ev.old_value)
+			ev.have_old = 1;
+	}
+	if (form != NULL && form->expiry_set) {
+		n = snprintf(ev.new_value, sizeof ev.new_value, "%llu",
+			     (unsigned long long)form->expiry);
+		if (n > 0 && (size_t)n < sizeof ev.new_value)
+			ev.have_new = 1;
+	}
+	stamp_event(&ev, w);
+	emit_log(&ev);
+}
+
 static void cap_reject(struct ecs_world *w, const struct proto_action *slot, uint16_t reason,
 		       const char *token, uint16_t token_len)
 {
@@ -4928,6 +4995,7 @@ static void cap_fail_field(struct ecs_world *w, const struct proto_action *slot,
 	int echo = form->token_set && form->token_len >= 1 &&
 		   form->token_len <= PROTO_RESUME_TOKEN_MAX;
 
+	note_cap_reject(w, slot, (uint16_t)PROTO_VIEW_REJECT_BAD_FIELD, form);
 	cap_reject(w, slot, (uint16_t)PROTO_VIEW_REJECT_BAD_FIELD, echo ? form->token : NULL,
 		   echo ? form->token_len : 0);
 }
@@ -4935,6 +5003,7 @@ static void cap_fail_field(struct ecs_world *w, const struct proto_action *slot,
 static void cap_reject_form(struct ecs_world *w, const struct proto_action *slot, uint16_t reason,
 			    const struct cap_form *form)
 {
+	note_cap_reject(w, slot, reason, form);
 	if (form->token_set)
 		cap_reject(w, slot, reason, form->token, form->token_len);
 	else
@@ -4949,12 +5018,54 @@ static int cap_cheby(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
 	return dx > dy ? (int)dx : (int)dy;
 }
 
+/* Indices match north, west, south, east. Heading is the longer axis.
+ * |line_x| >= |line_y| is east or west. Right of east is south, of west
+ * is north, of north is east, of south is west. A tied candidate yields
+ * to the right-hand cardinal, then the left, then the earlier scan.
+ */
+static int keep_right_replaces(int cand, int best, int32_t line_x, int32_t line_y)
+{
+	int32_t ax = line_x < 0 ? -line_x : line_x;
+	int32_t ay = line_y < 0 ? -line_y : line_y;
+	int right;
+	int left;
+
+	if (best < 0)
+		return 1;
+	if (ax == 0 && ay == 0)
+		return 0;
+	if (ax >= ay) {
+		if (line_x >= 0) {
+			right = 2;
+			left = 0;
+		} else {
+			right = 0;
+			left = 2;
+		}
+	} else if (line_y >= 0) {
+		right = 3;
+		left = 1;
+	} else {
+		right = 1;
+		left = 3;
+	}
+	if (cand == right)
+		return 1;
+	if (best == right)
+		return 0;
+	if (cand == left)
+		return 1;
+	return 0;
+}
+
 /* 1 already in range. 0 one cardinal in *action. 2 no step.
  * Distances run backward from the Chebyshev ring so every
  * shortest first step is visible. The kept step is the one
  * closest to the line from the actor to the target. Equal
- * cross-track keeps the smaller remaining axis, then north,
- * west, south, east. The actor cell itself stays traversable.
+ * cross-track keeps the smaller remaining axis. A remaining
+ * tie keeps the right-hand side of the goal heading, then the
+ * left, then north, west, south, east. The actor cell itself
+ * stays traversable.
  */
 static int cap_toward(struct ecs_world *w, uint32_t self, int32_t tx, int32_t ty,
 		      uint16_t *action)
@@ -5049,7 +5160,9 @@ static int cap_toward(struct ecs_world *w, uint32_t self, int32_t tx, int32_t ty
 			cross = -cross;
 		span = dxs[x] != 0 ? (line_x < 0 ? -(int)line_x : (int)line_x)
 				    : (line_y < 0 ? -(int)line_y : (int)line_y);
-		if (best < 0 || cross < best_cross || (cross == best_cross && span < best_span)) {
+		if (best < 0 || cross < best_cross || (cross == best_cross && span < best_span) ||
+		    (cross == best_cross && span == best_span &&
+		     keep_right_replaces((int)x, best, line_x, line_y))) {
 			best = (int)x;
 			best_cross = cross;
 			best_span = span;
